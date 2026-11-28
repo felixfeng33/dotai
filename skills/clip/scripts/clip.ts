@@ -335,6 +335,7 @@ export class Clip {
 
   /** Glides to the middle of a control and clicks it. */
   async click(target: Locator) {
+    await target.scrollIntoViewIfNeeded()
     const box = await target.boundingBox()
     if (!box) throw new Error(`${target} is not on the page`)
     await this.glide(box.x + box.width / 2, box.y + box.height / 2)
@@ -892,8 +893,8 @@ export async function renderClip(
 
 type Box = { x: number; y: number; w: number; h: number }
 
-/** Where two RGB frames of `w`×`h` pixels differ, as a box in those pixels, or undefined when they match. A blob under a quarter of the largest one, such as a cursor that moved, does not count, and neither does one of `minArea` pixels or fewer. */
-export function changedBox(a: Uint8Array, b: Uint8Array, w: number, h: number, minArea = 0): Box | undefined {
+/** Where two RGB frames of `w`×`h` pixels differ, as a box in those pixels, or undefined when they match. A blob under a quarter of the largest one, such as a cursor that moved, does not count unless it exceeds `keepOver`, and neither does one of `minArea` pixels or fewer. */
+export function changedBox(a: Uint8Array, b: Uint8Array, w: number, h: number, minArea = 0, keepOver = Infinity): Box | undefined {
   const r = 4
   const on = new Uint8Array(w * h)
   for (let i = 0; i < w * h; i++) on[i] = Math.max(Math.abs(a[3 * i] - b[3 * i]), Math.abs(a[3 * i + 1] - b[3 * i + 1]), Math.abs(a[3 * i + 2] - b[3 * i + 2])) > 32 ? 1 : 0
@@ -927,7 +928,7 @@ export function changedBox(a: Uint8Array, b: Uint8Array, w: number, h: number, m
     blobs.push({ x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1, area })
   }
   const big = Math.max(0, ...blobs.map(b => b.area))
-  const kept = blobs.filter(b => b.area > minArea && b.area >= big / 4)
+  const kept = blobs.filter(b => b.area > minArea && (b.area >= big / 4 || b.area > keepOver))
   if (!kept.length) return undefined
   const [x0, y0] = [Math.min(...kept.map(b => b.x)), Math.min(...kept.map(b => b.y))]
   return { x: x0, y: y0, w: Math.max(...kept.map(b => b.x + b.w)) - x0, h: Math.max(...kept.map(b => b.y + b.h)) - y0 }
@@ -1143,17 +1144,22 @@ const pageSize = async (clip: string, scale: number) =>
 const frameCount = async (clip: string) =>
   Number((await run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-count_packets', '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', clip])).trim())
 
-/** Puts the still before a change beside or above the still after it, both cropped to the area where they differ, each in its card, under an optional head, as one PNG. `scale` is how many image pixels each CSS px takes, so the cards and the head keep their size beside the page. Returns its review. */
-export async function renderPair(images: [before: string, after: string], out: string, { bar, scale = 1 }: { bar?: Bar; scale?: number } = {}): Promise<Review> {
+/** Puts the still before a change beside or above the still after it, both cropped to the area where they differ (or the full image with `full`, or an explicit CSS-px `crop`), each in its card, under an optional head, as one PNG. `scale` is how many image pixels each CSS px takes, so the cards and the head keep their size beside the page. Returns its review. */
+export async function renderPair(
+  images: [before: string, after: string],
+  out: string,
+  { bar, scale = 1, full = false, crop }: { bar?: Bar; scale?: number; full?: boolean; crop?: Crop } = {},
+): Promise<Review> {
   const review: Review = { fails: [], fixes: [], suggests: [] }
   const sizes = await Promise.all(images.map(f => pageSize(f, scale)))
   if (sizes[0].join() !== sizes[1].join()) return { ...review, fails: [`the before still is ${sizes[0].map(n => n * scale).join('x')} and the after still ${sizes[1].map(n => n * scale).join('x')}; take both at one size`] }
   const [width, height] = sizes[1]
   const [qw, qh] = [Math.round(width / 2), Math.round(height / 2)]
   const rgb = images.map(f => Bun.spawnSync(['ffmpeg', '-v', 'error', '-i', f, '-vf', `scale=${qw}:${qh}`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-']).stdout)
-  const box = changedBox(rgb[0], rgb[1], qw, qh)
+  const box = changedBox(rgb[0], rgb[1], qw, qh, 0, CURSOR_AREA)
   if (!box) return { ...review, fails: ['the two stills show the same thing; take the before still on the code before the change'] }
-  const c = cropAround(box, [width / qw, height / qh], width, height)
+  const c = crop ? fitCrop(crop, { width, height }) : full ? { x: 0, y: 0, w: width, h: height } : cropAround(box, [width / qw, height / qh], width, height)
+  if (c.w <= 0 || c.h <= 0) return { ...review, fails: [`crop ${JSON.stringify(crop)} leaves an empty area inside ${width}x${height}`] }
   const src = images.map(f => `data:image/png;base64,${readFileSync(f).toString('base64')}`)
   // The stills sit in the same cards as a clip's copies, side by side when both fit the page's width or each is taller than wide, because two phone screens stacked made a strip four times as tall as wide (the owner, 2026-11-26).
   const { marginPx: m, gapPx: g, bandPx: b, borderPx: e, radiusPx: r, labelPx } = CARD
@@ -1183,6 +1189,7 @@ export async function renderPair(images: [before: string, after: string], out: s
 
 /** A still just before each caption gives way to the next, and one on the last frame, so whoever sends the clip can read what it shows. */
 export async function stills(file: string, captions: Beat[], dir: string): Promise<string[]> {
+  rmSync(dir, { recursive: true, force: true })
   mkdirSync(dir, { recursive: true })
   const duration = await durationOf(file)
   const times = [...captions.slice(1).map(c => c.t - 0.15), duration - 0.1]
@@ -1422,11 +1429,22 @@ if (import.meta.main) {
   } else if (cmd === 'pair' && args[0] && args[1] && args[2] && !args[2].startsWith('--')) {
     const tag = flag('tag')
     const title = flag('title')
-    const review = await renderPair([args[0], args[1]], args[2], { bar: tag && title ? { tag, title } : undefined, scale: Number(flag('scale') ?? 1) })
+    const full = args.includes('--full')
+    const rawCrop = flag('crop')
+    let crop: Crop | undefined
+    if (rawCrop) {
+      const parts = rawCrop.split(',').map(Number)
+      if (parts.length !== 4 || parts.some(n => !Number.isFinite(n))) {
+        printReview({ fails: [`--crop "${rawCrop}" must be x,y,w,h in CSS px`], fixes: [], suggests: [] })
+        process.exit(2)
+      }
+      crop = { x: parts[0], y: parts[1], w: parts[2], h: parts[3] }
+    }
+    const review = await renderPair([args[0], args[1]], args[2], { bar: tag && title ? { tag, title } : undefined, scale: Number(flag('scale') ?? 1), full, crop })
     printReview({ ...review, stills: review.fails.length ? [] : [args[2]] })
     process.exit(review.fails.length ? 1 : 0)
   } else {
-    console.error('usage: bun scripts/clip.ts review <take dir> | render <take dir> <out.mp4> [--before <take dir>] [--tag <tag> --title <title>] [--route <path> [--build <commit>] [--names <reference>,<beta>]] | pair <before.png> <after.png> <out.png> [--scale <n>] [--tag <tag> --title <title>]')
+    console.error('usage: bun scripts/clip.ts review <take dir> | render <take dir> <out.mp4> [--before <take dir>] [--tag <tag> --title <title>] [--route <path> [--build <commit>] [--names <reference>,<beta>]] | pair <before.png> <after.png> <out.png> [--scale <n>] [--full | --crop x,y,w,h] [--tag <tag> --title <title>]')
     process.exit(2)
   }
 }

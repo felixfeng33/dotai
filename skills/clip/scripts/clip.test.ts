@@ -24,6 +24,7 @@ import {
   pairLayout,
   projectShape,
   renderClip,
+  renderCompare,
   renderPair,
   reproLayout,
   reviewTake,
@@ -218,6 +219,73 @@ describe('a before-and-after pair', () => {
     const other = join(dir, 'other.png')
     Bun.spawnSync(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=white:s=640x480', '-frames:v', '1', other])
     expect((await renderPair([before, other], out)).fails[0]).toContain('take both at one size')
+
+    const multiBefore = still('multi-before', ',drawbox=x=100:y=40:w=220:h=160:color=gray:t=fill,drawbox=x=100:y=500:w=100:h=30:color=gray:t=fill')
+    const multiAfter = still('multi-after', ',drawbox=x=100:y=40:w=220:h=160:color=black:t=fill,drawbox=x=100:y=500:w=100:h=30:color=black:t=fill')
+    expect((await renderPair([multiBefore, multiAfter], out)).fails).toEqual([])
+    const [, mh] = Bun.spawnSync(['ffprobe', '-v', 'error', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', out]).stdout.toString().trim().split(',').map(Number)
+    expect(mh).toBeGreaterThan(500)
+
+    expect((await renderPair([before, after], out, { full: true })).fails).toEqual([])
+    const [fw, fh] = Bun.spawnSync(['ffprobe', '-v', 'error', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', out]).stdout.toString().trim().split(',').map(Number)
+    expect(fw).toBeGreaterThan(800)
+    expect(fh).toBeGreaterThan(600)
+
+    expect((await renderPair([before, after], out, { crop: { x: 80, y: 360, w: 260, h: 100 } })).fails).toEqual([])
+    const [cw, ch] = Bun.spawnSync(['ffprobe', '-v', 'error', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', out]).stdout.toString().trim().split(',').map(Number)
+    expect(cw).toBeGreaterThan(520)
+    expect(cw).toBeLessThan(700)
+    expect(ch).toBeLessThan(200)
+  }, 60_000)
+
+  test('renderCompare takes each beat still at its aligned beat time instead of only the final state', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'clip-compare-'))
+    const mkTake = (name: string, beat1S: number, totalS: number, beat0Color: string) => {
+      const d = join(dir, name)
+      mkdirSync(d, { recursive: true })
+      const video = join(d, 'clip.mp4')
+      const { width, height, scale } = CLIP.pair
+      const [pw, ph] = [width * scale, height * scale]
+      // Beat 0 shows a colored box that differs between before and after; beat 1 shows an identical black box in both.
+      const vf = `drawbox=x=120:y=120:w=1200:h=900:color=${beat0Color}:t=fill:enable='lt(t,${beat1S + 0.2})',drawbox=x=120:y=120:w=1200:h=900:color=black:t=fill:enable='gte(t,${beat1S + 0.2})'`
+      Bun.spawnSync(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', `color=c=white:s=${pw}x${ph}:r=60:d=${totalS + 0.4},${vf}`, '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', video])
+      const t: Take = {
+        video,
+        startMs: 200,
+        endMs: Math.round((totalS + 0.2) * 1000),
+        trailFrom: 0,
+        captions: [{ t: 0.2, text: 'Open dialog' }, { t: beat1S, text: 'Close dialog' }],
+        holds: [[0.2, beat1S], [beat1S, totalS]],
+        view: CLIP.pair,
+        textPx: 16,
+      }
+      writeFileSync(join(d, 'take.json'), JSON.stringify(t))
+      writeFileSync(join(d, 'trail.json'), '[]')
+      return d
+    }
+    const before = mkTake('before', 1.5, 3.0, 'red')
+    const after = mkTake('after', 2.2, 3.7, 'blue')
+    const out = join(dir, 'compare.mp4')
+    const res = await renderCompare(before, after, out, { bar: { tag: 'link', title: 'preserve url on label edit' } })
+    expect(res.fails).toEqual([])
+    expect(res.stills).toHaveLength(2)
+    // Still 1 is from aligned beat 0 (left card red, right card blue); still 2 is the final state (both black).
+    const centerRgb = (png: string, xFrac: number) => {
+      const [w, h] = Bun.spawnSync(['ffprobe', '-v', 'error', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', png]).stdout.toString().trim().split(',').map(Number)
+      const [cx, cy] = [Math.round(w * xFrac), Math.round(h * 0.62)]
+      const raw = Bun.spawnSync(['ffmpeg', '-v', 'error', '-i', png, '-vf', `crop=20:20:${cx - 10}:${cy - 10},scale=1:1:flags=area`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-']).stdout
+      return [raw[0], raw[1], raw[2]]
+    }
+    const [r0, g0, b0] = centerRgb(res.stills[0], 0.25)
+    const [r1, g1, b1] = centerRgb(res.stills[0], 0.75)
+    expect(r0).toBeGreaterThan(180)
+    expect(b0).toBeLessThan(80)
+    expect(b1).toBeGreaterThan(180)
+    expect(r1).toBeLessThan(80)
+    for (const frac of [0.25, 0.75]) {
+      const [r, g, b] = centerRgb(res.stills[1], frac)
+      expect(Math.max(r, g, b)).toBeLessThan(50)
+    }
   }, 60_000)
 })
 
@@ -307,6 +375,19 @@ describe('captions, titles, crop, and rendering', () => {
       }
     } finally {
       server.stop(true)
+    }
+  }, 30_000)
+
+  test('click scrolls an off-viewport target into view before reading its bounding box', async () => {
+    const clip = await openClip(
+      `data:text/html,${encodeURIComponent('<div style="height:1400px"></div><button id="below" onclick="window.__clicked=true">Click me</button>')}`,
+      { cursor: false },
+    )
+    try {
+      await clip.click(clip.page.locator('#below'))
+      expect(await clip.page.evaluate(() => (window as any).__clicked)).toBe(true)
+    } finally {
+      await clip.browser.close()
     }
   }, 30_000)
 })

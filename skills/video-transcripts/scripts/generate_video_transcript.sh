@@ -5,15 +5,11 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage:
-  generate_video_transcript.sh <video-path-or-url> [--title TITLE] [--frames DIR] [--model MODEL] [--debug-dir DIR]
+  generate_video_transcript.sh <video-path-or-url> [--title TITLE] [--frames DIR] [--debug-dir DIR]
 
-Writes the video's frames to --frames DIR (default: a new temporary
-directory), named by second, prints that directory on stderr, writes
-frames-brief.md there and has Gemini 4 Neon transcribe the frames through
-agy.
-
-Exits 3 when agy gives no transcript, so the skill's Frames fallback
-transcribes the clip from the same brief.
+Downloads or reads the video, writes 1fps frames and contact sheets to --frames DIR
+(default: a new temporary directory), extracts speech.wav when audio is present,
+and writes frames-brief.md for the active agent or subagent to transcribe directly.
 
 Examples:
   generate_video_transcript.sh "/tmp/bug.mov" --title "Preview link leaves workflow"
@@ -33,8 +29,6 @@ shift
 
 TITLE=""
 FRAMES_DIR=""
-MODEL="${VIDEO_TRANSCRIPTS_MODEL:-gemini-4-neon-high}"
-TIMEOUT="${VIDEO_TRANSCRIPTS_TIMEOUT:-600}"
 DEBUG_DIR=""
 
 while [[ $# -gt 0 ]]; do
@@ -45,10 +39,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --frames)
       FRAMES_DIR="${2:-}"
-      shift 2
-      ;;
-    --model)
-      MODEL="${2:-}"
       shift 2
       ;;
     --debug-dir)
@@ -429,135 +419,6 @@ write_frames_brief() {
   } > "$BRIEF"
 }
 
-normalize_output() {
-  local raw="$1"
-  raw="$(printf '%s\n' "$raw" | sed -e '1{/^```[a-zA-Z0-9_-]*$/d;}' -e '${/^```$/d;}')"
-  raw="$(
-    printf '%s\n' "$raw" | awk '
-      /^\[[0-9][0-9]:[0-9][0-9]\] / {
-        prefix = substr($0, 1, 7)
-        rest = substr($0, 9)
-        if (rest !~ /^\(.*\)$/) {
-          $0 = prefix " (" rest ")"
-        }
-      }
-      { print }
-    '
-  )"
-
-  if grep -q '<video-transcripts>' <<<"$raw"; then
-    printf '%s\n' "$raw"
-    return 0
-  fi
-
-  if grep -q '<video-transcript ' <<<"$raw"; then
-    printf '<video-transcripts>\n%s\n</video-transcripts>\n' "$raw"
-    return 0
-  fi
-
-  return 1
-}
-
-count_timestamps() {
-  local text="$1"
-  grep -c '^\[[0-9][0-9]:[0-9][0-9]\]' <<<"$text" || true
-}
-
-has_repeated_lines() {
-  awk '
-    /^\[[0-9][0-9]:[0-9][0-9]\]/ {
-      without_quoted_text = tolower(substr($0, 8))
-      gsub(/"[^"]*"/, "\"\"", without_quoted_text)
-      gsub(/[^a-z"]+/, " ", without_quoted_text)
-      count[without_quoted_text]++
-      total++
-    }
-
-    END {
-      for (line in count) {
-        if (count[line] > most) {
-          most = count[line]
-        }
-        repeats += count[line] - 1
-      }
-      exit (most >= 5 && repeats * 2 >= total) ? 0 : 1
-    }
-  ' <<<"$1"
-}
-
-agy_answer() {
-  jq -rnR '[inputs | fromjson? | select(.event == "result")] | last | .result.response // empty' "$1"
-}
-
-# agy ends a print run with no answer when it reaches a permission it would ask
-# for, so the settings deny each action the transcriber must not take, and the
-# prompt keeps every shell command in agy's sandbox.
-transcribe_with_agy() {
-  local scratch frames settings prompt answer normalized timestamp_count pid watchdog
-  local events="$WORK_DIR/agy.jsonl"
-  local status=0
-
-  if ! command -v agy >/dev/null 2>&1; then
-    echo "agy is not installed." >&2
-    return 1
-  fi
-
-  scratch="$(mktemp -d "$WORK_DIR/agy.XXXXXX")"
-  scratch="$(cd "$scratch" && pwd -P)"
-  frames="$(cd "$FRAMES_DIR" && pwd -P)"
-  settings="$(jq -nc --arg scratch "$scratch" --arg frames "$frames" '{
-    agentMode: "",
-    toolPermission: "proceed-in-sandbox",
-    permissions: {
-      allow: ["read_file(*)", "write_file(\($scratch))"],
-      deny: ["write_file(\($frames))", "execute_url(*)", "read_url(*)", "mcp(*)"]
-    }
-  }')"
-  prompt="Your working directory is a scratch folder. Run every shell command inside agy's sandbox, because a request to leave it ends your run with no answer. Put your whole answer in your final message.
-
-$(cat "$BRIEF")"
-
-  (cd "$scratch" && exec agy -p "$prompt" --model "$MODEL" --settings "$settings" --sandbox --output-format stream-json) \
-    < /dev/null > "$events" 2> "$WORK_DIR/agy.stderr" &
-  pid=$!
-  (sleep "$TIMEOUT" && kill "$pid") 2>/dev/null &
-  watchdog=$!
-  wait "$pid" || status=$?
-  pkill -P "$watchdog" 2>/dev/null || true
-
-  if [[ -n "$DEBUG_DIR" ]]; then
-    printf '%s\n' "$prompt" > "$DEBUG_DIR/agy.prompt.md"
-    cp "$events" "$DEBUG_DIR/agy.jsonl"
-    cp "$WORK_DIR/agy.stderr" "$DEBUG_DIR/agy.stderr"
-  fi
-
-  answer="$(agy_answer "$events")"
-  if [[ -z "$answer" ]]; then
-    local why="exit $status"
-    (( status >= 128 )) && why="stopped after $TIMEOUT s"
-    echo "agy gave no answer ($why): $(grep -m 1 -i 'error' "$WORK_DIR/agy.stderr" || tail -n 3 "$WORK_DIR/agy.stderr")" >&2
-    return 1
-  fi
-  if [[ "$answer" == "This request was blocked by Gemini's filters"* ]]; then
-    echo "Gemini's filters blocked the transcript." >&2
-    return 1
-  fi
-  if ! normalized="$(normalize_output "$answer")"; then
-    echo "agy's answer held no transcript XML." >&2
-    return 1
-  fi
-  timestamp_count="$(count_timestamps "$normalized")"
-  if (( timestamp_count < MIN_LINES )); then
-    echo "Transcript from $MODEL looked too thin ($timestamp_count timestamp lines)." >&2
-    return 1
-  fi
-  if has_repeated_lines "$normalized"; then
-    echo "Transcript from $MODEL repeats the same line." >&2
-    return 1
-  fi
-  printf '%s\n' "$normalized"
-}
-
 VIDEO_PATH="$(download_input_if_needed "$INPUT")"
 if [[ ! -f "$VIDEO_PATH" ]]; then
   echo "Video not found: $VIDEO_PATH" >&2
@@ -570,19 +431,13 @@ fi
 bash "$(dirname "${BASH_SOURCE[0]}")/video_frames.sh" "$VIDEO_PATH" --output "$FRAMES_DIR" >/dev/null
 echo "Frames: $FRAMES_DIR (frames/t0012.png is 00:12; sheet-SSSS-SSSS.png shows nine seconds)" >&2
 
-seconds="$(find "$FRAMES_DIR/frames" -name 't*.png' | wc -l | tr -d ' ')"
-one_line_per_five_seconds=$(( (seconds + 4) / 5 ))
-MIN_LINES=$(( one_line_per_five_seconds < 5 ? one_line_per_five_seconds : 5 ))
-
 if [[ -z "$TITLE" ]]; then
   TITLE="$(basename "$VIDEO_PATH")"
   TITLE="${TITLE%.*}"
 fi
 
-# The frames carry no sound, so a sound track goes beside them as a WAV file:
-# agy plays WAV and MP3 but heard nothing in an M4A, and every ffmpeg build
-# writes WAV. A WAV keeps no start time, so silence fills the time before a
-# sound track that starts late, which keeps speech on the video's clock.
+# Extract audio as WAV beside the frames so multimodal agents with audio support
+# (such as Antigravity Neon via read_file) can transcribe speech on the video clock.
 RECORDING=""
 if [[ -n "$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$VIDEO_PATH")" ]]; then
   if ffmpeg -hide_banner -loglevel error -y -i "$VIDEO_PATH" -map 0:a:0 -af aresample=async=1:first_pts=0 -ac 1 -ar 16000 "$FRAMES_DIR/speech.wav"; then
@@ -594,11 +449,4 @@ fi
 
 BRIEF="$FRAMES_DIR/frames-brief.md"
 write_frames_brief
-
-if transcript="$(transcribe_with_agy)"; then
-  printf '%s\n' "$transcript"
-  exit 0
-fi
-
-echo "agy gave no transcript. Transcribe from frames with $BRIEF, as the skill's Frames fallback says." >&2
-exit 3
+printf 'Frames: %s\nBrief: %s\n' "$FRAMES_DIR" "$BRIEF"

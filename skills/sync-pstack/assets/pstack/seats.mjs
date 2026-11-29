@@ -5,12 +5,12 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ask } from './cross.mjs';
+import { AGY_REFUSAL, ask } from './cross.mjs';
 
-const RUN = String.raw`(claude|codex|agy):([^@\s|]+)(?:@(\w+))?`;
+const RUN = String.raw`(claude|codex):([^@\s|]+)(?:@(\w+))?`;
 const SEAT = new RegExp(String.raw`^([\w-]+)=${RUN}(?:\|${RUN})?$`, 'u');
 const CLAUDE_SEAT_NOTE = 'You run in plan mode and cannot leave it. Read-only commands work, and expect every write to be refused, a scratch copy included. Prove what a read-only command can prove, and name each probe that needs a write, with its commands, so the lead can run it.';
-const usage = 'Usage: node .agents/pstack/seats.mjs --dir <answer dir> (--prompt-file <path> | --prompt <prompt>) [--timeout <seconds>] [--read-dir <dir>]... [--offline] [--effort-root <dir>] <name>=<claude|codex|agy>:<model>[@<effort>][|<fallback runtime>:<model>[@<effort>]]...';
+const usage = 'Usage: node .agents/pstack/seats.mjs --dir <answer dir> (--prompt-file <path> | --prompt <prompt>) [--timeout <seconds>] [--read-dir <dir>]... [--offline] [--effort-root <dir>] <name>=<claude|codex>:<model>[@<effort>][|<fallback runtime>:<model>[@<effort>]]...';
 
 function mainCheckout() {
   try {
@@ -57,6 +57,10 @@ export async function main(argv) {
       readDirs.push(resolve(value));
     }
     else {
+      if (/(?:=|\|)agy:/u.test(arg)) {
+        console.error(`${AGY_REFUSAL}\n${usage}`);
+        return 2;
+      }
       const match = arg.match(SEAT);
       if (!match || seats.some((seat) => seat.name === match[1])) {
         console.error(`${match ? 'seat name given twice' : 'bad seat'}: ${arg}\n${usage}`);
@@ -90,7 +94,7 @@ export async function main(argv) {
       }
     }),
   );
-  const skipped = (answer) => !answer.ok && (answer.refused || answer.limited || answer.runtime === 'agy' || answer.runtime === 'codex');
+  const skipped = (answer) => !answer.ok && (answer.refused || answer.limited || answer.runtime === 'codex');
   for (const answer of answers) {
     const reason = answer.text.split('\n')[0];
     const outcome = answer.ok ? 'ok' : answer.refused ? `skipped, its provider refused the prompt for ${answer.refused}` : answer.limited ? 'skipped, its usage limit ran out' : skipped(answer) ? `skipped, ${reason}` : `failed, ${reason}`;

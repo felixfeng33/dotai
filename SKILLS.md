@@ -14,7 +14,7 @@
 | Skill | Purpose |
 | --- | --- |
 | [clip](skills/clip/SKILL.md) | Record, check and render demo clips or stacked before-and-after images/clips for chat, team posts, social posts, or bug repros. Use before recording any app clip or attaching before/after screenshots. |
-| [video-transcripts](skills/video-transcripts/SKILL.md) | Transcribe a supplied local or linked video from one frame per second with Gemini 4 Neon through agy, or with a Claude subagent when agy fails, and check the transcript against the frames, when a recording's contents are needed as evidence, such as a bug recording on an issue, PR or comment, or a question about what a video shows. |
+| [video-transcripts](skills/video-transcripts/SKILL.md) | Extract one-frame-per-second stills, contact sheets, and speech audio from a local or linked video, transcribe them with the active agent or subagent (never shelling out to agy -p), and verify the transcript against the frames. |
 
 ## Workflow (3)
 
@@ -63,7 +63,7 @@ These skills remain installed when a tool is absent; an unavailable live action 
 - **skill-audit:** Node.js 22+.
 - **start:** A T3 Code session with the t3-code MCP tools (`t3_thread_launch` and `create_threads`, directly or via `acp-mcp-call`).
 - **sync-pstack:** Node.js 22+ and Git; the Claude Code and Codex CLIs for plugin pins and smoke tests.
-- **video-transcripts:** ffmpeg, curl, jq and a signed-in agy (Antigravity CLI).
+- **video-transcripts:** ffmpeg, ffprobe, curl, and jq.
 
 ## Deliberate boundaries
 

@@ -2,8 +2,8 @@
 // Installed by the sync-pstack skill.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { constants, homedir, tmpdir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -23,7 +23,8 @@ function managedCodexConfig() {
   return ['/etc/codex', '/Library/Managed Preferences/com.openai.codex.plist', `/Library/Managed Preferences/${user}/com.openai.codex.plist`].find((p) => existsSync(p));
 }
 
-export const MODELS = { claude: 'opus', codex: 'gpt-6.2-sol', agy: 'gemini-4-neon' };
+export const MODELS = { claude: 'opus', codex: 'gpt-6.2-sol' };
+export const AGY_REFUSAL = 'cross.mjs refuses --to agy: delegating from Claude Code or Codex to Antigravity violates Antigravity consumer TOS. Run Neon/Hydrogen only from an interactive Antigravity lead in T3 Code (invoke_subagent / delegate_task), or use a Gemini API key.';
 
 export const otherRuntime = (env = process.env) => (env.CLAUDECODE ? 'codex' : 'claude');
 
@@ -151,87 +152,22 @@ function loggedError(sessions, id, startedAt) {
   return null;
 }
 
-const AGY_SANDBOXED = "Every shell command you run stays in agy's sandbox. Never ask to run one outside it, even when the sandbox blocks the network, and never write outside the scratch folder, because either request ends your run with no answer.";
-const AGY_UNBOXED = "Your shell runs outside agy's sandbox and reaches the network, so read a page with curl and clone a repository into the scratch folder to check a claim. Write only the scratch folder, and never push, post, comment or open a PR, because a review changes nothing outside it.";
 const scratchBrief = (project, browser, prompt) =>
   `Your working directory is a scratch folder you may write. The project is ${project}: read it by absolute path and never write it. ${browser} For each probe that needs a browser, put its full script and commands in your answer so the lead can run it.\n\n${prompt}\n\nPut your whole answer in your final message. Nobody reads the files you write in the scratch folder, and it is deleted when you finish, so for each file you wrote there that your answer cites or runs, paste its full source and the commands that create any fixture it reads.`;
-
-// An agy print run that reaches a permission it would ask for ends with no answer,
-// so each action a seat must not take that a rule can name is denied, which fails
-// only that call. A personal account ignores an unsandboxed(*) rule, so only the
-// brief keeps a seat from asking to run a command outside the sandbox.
-// Auto mode runs a command it judges safe outside the sandbox, so the seat runs in
-// default mode with every command in the sandbox. agy checks the real path a tool
-// touches, such as /private/var for macOS's /var.
-const realPath = (path) => {
-  try {
-    return realpathSync(path);
-  } catch {
-    return path;
-  }
-};
-const agySettings = (scratch, readOnly, offline) => ({
-  agentMode: '',
-  toolPermission: 'proceed-in-sandbox',
-  permissions: {
-    allow: ['read_file(*)', `write_file(${realPath(scratch)})`, ...(offline ? [] : ['read_url(*)', 'mcp(*)'])],
-    deny: [...[...new Set(readOnly.map(realPath))].map((dir) => `write_file(${dir})`), 'execute_url(*)', ...(offline ? ['read_url(*)', 'mcp(*)'] : [])],
-  },
-});
-
-// agy prints a Gemini filter block as its answer and exits 0.
-const GEMINI_FILTERED = /^This request was blocked by Gemini's filters\b/u;
-// agy streams one JSON event a line and ends with a result event that holds the answer.
-const agyAnswer = (stdout) => {
-  for (const line of stdout.split('\n').reverse()) {
-    try {
-      const event = JSON.parse(line);
-      if (event.event === 'result') return event.result?.response ?? '';
-    } catch {}
-  }
-  return '';
-};
-const gitLines = (dir, args) => {
-  const run = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
-  return run.status === 0 ? run.stdout.trim().split('\n') : null;
-};
-const linkedMainCheckout = (dir) => {
-  const [top, common] = gitLines(dir, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir']) ?? [];
-  const main = common && dirname(common);
-  return top && main !== top ? main : null;
-};
-const checkoutState = (dir) => {
-  const hash = createHash('sha256');
-  for (const args of [['status', '--porcelain'], ['diff', 'HEAD', '--binary']]) hash.update(spawnSync('git', ['-C', dir, ...args], { maxBuffer: 1 << 30 }).stdout ?? '');
-  return hash.digest('hex');
-};
-const withoutPushOrGitHub = (env) => {
-  const guard = mkdtempSync(join(tmpdir(), 'pstack-seat-'));
-  mkdirSync(join(guard, 'gh'));
-  mkdirSync(join(guard, 'hooks'));
-  writeFileSync(join(guard, 'hooks/pre-push'), '#!/bin/sh\necho "a seat never pushes" >&2\nexit 1\n', { mode: 0o755 });
-  for (const name of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']) delete env[name];
-  const count = Number(env.GIT_CONFIG_COUNT ?? 0);
-  const config = [['core.hooksPath', join(guard, 'hooks')], ['url.pstack-seat-no-push:.pushInsteadOf', '']];
-  config.forEach(([key, value], i) => Object.assign(env, { [`GIT_CONFIG_KEY_${count + i}`]: key, [`GIT_CONFIG_VALUE_${count + i}`]: value }));
-  Object.assign(env, { GH_CONFIG_DIR: join(guard, 'gh'), GIT_CONFIG_COUNT: String(count + config.length) });
-  return guard;
-};
 
 // Codex writes its final message only to the -o file, and reads a piped stdin
 // as more prompt, so stdin is closed and the answer comes only from that file.
 // A child that ignores SIGTERM, or leaves a descendant holding its pipes, is
 // killed and abandoned at the deadline.
 export async function ask(runtime, prompt, { cwd = process.cwd(), effortRoot = cwd, timeout, idle = IDLE_SECONDS, model = MODELS[runtime], effort, hooks = false, userConfig = false, readDirs = [], bypass = false, reach = false, offline = false } = {}) {
+  if (runtime === 'agy') return { runtime, ok: false, text: AGY_REFUSAL };
   const max = maxEffort(effortRoot);
   effort = capEffort(effort ?? max, max);
   const managed = runtime === 'codex' && !bypass && !reach && managedCodexConfig();
   if (managed) return { runtime, ok: false, text: `${managed} would still load over the command line; refusing to run` };
-  const scratch = reach || runtime === 'agy';
+  const scratch = reach;
   const runCwd = scratch ? mkdtempSync(join(tmpdir(), 'pstack-reach-')) : cwd;
   if (reach) prompt = scratchBrief(cwd, 'Your sandbox cannot run a browser, because Chromium, Firefox and WebKit die there as they start, so never start or drive one, through Playwright or any other tool.', prompt);
-  const unboxed = runtime === 'agy' && !offline;
-  if (runtime === 'agy') prompt = scratchBrief(cwd, `${unboxed ? AGY_UNBOXED : AGY_SANDBOXED} Never start or drive a browser, through Playwright, your browser tools or any other tool.`, prompt);
   const launchArgs = bypass ? [] : reach ? [...NO_EXEC_RULES, '--skip-git-repo-check', '-c', 'web_search="live"'] : userConfig ? NO_EXEC_RULES : ISOLATED_CODEX_ARGS;
   stopOnSignals();
   const answerDir = mkdtempSync(join(tmpdir(), 'pstack-cross-'));
@@ -242,8 +178,6 @@ export async function ask(runtime, prompt, { cwd = process.cwd(), effortRoot = c
   const [command, args] =
     runtime === 'claude'
       ? ['claude', ['-p', '--session-id', sessionId, '--model', model, ...(effort ? ['--effort', effort] : []), ...(hooks ? [] : ['--settings', '{"disableAllHooks":true}']), ...readDirs.flatMap((dir) => ['--add-dir', dir]), ...(offline ? ['--disallowed-tools', 'WebFetch,WebSearch', '--strict-mcp-config'] : []), '--permission-mode', 'plan', '--', prompt]]
-      : runtime === 'agy'
-      ? ['agy', ['-p', prompt, '--model', effort ? `${model}-${effort}` : model, '--settings', JSON.stringify(agySettings(runCwd, [cwd, ...readDirs], offline)), unboxed ? '--dangerously-skip-permissions' : '--sandbox', '--output-format', 'stream-json']]
       : [
           'codex',
           [
@@ -264,10 +198,6 @@ export async function ask(runtime, prompt, { cwd = process.cwd(), effortRoot = c
   const { CLAUDECODE: _, CODEX_PERMISSION_PROFILE: __, PSTACK_READ_ONLY: ___, ...env } = process.env;
   if (!bypass) env.PSTACK_READ_ONLY = '1';
   env[SEAT_MARK] = sessionId;
-  const guard = unboxed ? withoutPushOrGitHub(env) : null;
-  if (guard) folders.add(guard);
-  const mainCheckout = unboxed ? linkedMainCheckout(cwd) : null;
-  const mainBefore = mainCheckout && checkoutState(mainCheckout);
   // Codex resolves a relative CODEX_HOME against its own working directory.
   const codexHome = resolve(runCwd, env.CODEX_HOME || join(homedir(), '.codex'));
   return new Promise((resolve) => {
@@ -283,7 +213,6 @@ export async function ask(runtime, prompt, { cwd = process.cwd(), effortRoot = c
       for (const timer of timers) clearTimeout(timer);
       removeFolder(answerDir);
       if (scratch) removeFolder(runCwd);
-      if (guard) removeFolder(guard);
       resolve(answer);
     };
     const startedAt = new Date();
@@ -291,7 +220,7 @@ export async function ask(runtime, prompt, { cwd = process.cwd(), effortRoot = c
     const signalSeat = (signal) => signalProcesses(child.pid, sessionId, signal);
     // A session restart can kill this helper outright, which no signal handler sees, and the child's process group outlives it.
     if (child.pid) {
-      const runFolders = [answerDir, ...(scratch ? [runCwd] : []), ...(guard ? [guard] : [])];
+      const runFolders = [answerDir, ...(scratch ? [runCwd] : [])];
       watcher = spawn(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), 'seat-watch.mjs'), String(process.pid), String(child.pid), sessionId, ...runFolders], { env: envOutlivingSeat(process.env), stdio: 'ignore', detached: true });
       watcher.unref();
     }
@@ -343,20 +272,17 @@ export async function ask(runtime, prompt, { cwd = process.cwd(), effortRoot = c
         signalSeat('SIGKILL');
       }
       try {
-        const text = (runtime === 'codex' ? (existsSync(answerFile) ? readFileSync(answerFile, 'utf8') : '') : runtime === 'agy' ? agyAnswer(stdout) : stdout).trim();
-        const filtered = runtime === 'agy' && (GEMINI_FILTERED.test(text) || GEMINI_FILTERED.test(stdout.trim()));
-        const touched = mainCheckout && checkoutState(mainCheckout) !== mainBefore;
-        const warnings = [touched && `the seat changed the main checkout ${mainCheckout}; check it before using this answer.`].filter(Boolean);
-        const ok = code === 0 && text && !late && !filtered && !warnings.length;
+        const text = (runtime === 'codex' ? (existsSync(answerFile) ? readFileSync(answerFile, 'utf8') : '') : stdout).trim();
+        const ok = code === 0 && text && !late;
         const codex = runtime === 'codex' && !ok ? codexFailure(stdout, stderr, codexHome, startedAt) : null;
         // The Claude CLI prints a usage-limit refusal on stdout and nothing on stderr.
         const detail = codex?.message ?? (stderr.trim() || stdout.trim()).split('\n').slice(-5).join('\n');
         const extracted = text === stdout.trim() ? '' : text;
-        const failure = warnings.length ? `${warnings.join('\n\n')}\n\n${text}` : `${late || (code === 0 ? 'no answer' : `exit ${code ?? signal}`)}: ${detail}${extracted && `\n\n${extracted}`}`;
+        const failure = `${late || (code === 0 ? 'no answer' : `exit ${code ?? signal}`)}: ${detail}${extracted && `\n\n${extracted}`}`;
         // A Claude seat without --effort runs at the machine's default, which only its transcript records.
         const ran = runtime === 'claude' ? claudeSessionRun(sessionId) : null;
         const seat = `${ran?.model ?? model} @${ran?.effort ?? effort ?? 'default'}`;
-        done(ok ? { runtime, ok: true, text, seat } : { runtime, ok: false, text: failure, seat, ...(codex?.kind === 'cyber_policy' && { refused: 'security' }), ...(codex?.kind === 'usage_limit_exceeded' && { limited: true }), ...(filtered && { refused: 'safety' }) });
+        done(ok ? { runtime, ok: true, text, seat } : { runtime, ok: false, text: failure, seat, ...(codex?.kind === 'cyber_policy' && { refused: 'security' }), ...(codex?.kind === 'usage_limit_exceeded' && { limited: true }) });
       } catch (error) {
         done({ runtime, ok: false, text: error.message });
       }
@@ -392,10 +318,14 @@ async function main(argv) {
   const sources = [...positional, values.prompt, promptFile].filter((source) => source !== undefined);
   let prompt = sources[0] ?? '';
   const timeout = values.timeout === undefined ? undefined : Number(values.timeout);
-  const usage = 'Usage: node .agents/pstack/cross.mjs [--to codex|claude|agy] [--model <model>] [--effort <level>] [--timeout <seconds>] [--reach | --bypass] (--prompt-file <path> | --prompt <prompt> | <prompt>)';
+  const usage = 'Usage: node .agents/pstack/cross.mjs [--to codex|claude] [--model <model>] [--effort <level>] [--timeout <seconds>] [--reach | --bypass] (--prompt-file <path> | --prompt <prompt> | <prompt>)';
   if (help) {
     console.info(usage);
     return 0;
+  }
+  if (to === 'agy') {
+    console.error(`${AGY_REFUSAL}\n${usage}`);
+    return 2;
   }
   if (refusal) {
     console.error(`${refusal}\n${usage}`);

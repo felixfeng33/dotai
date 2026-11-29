@@ -27,7 +27,7 @@ const requirements = {
   'skill-audit': ['Node.js 22+'],
   start: ['A T3 Code session with the t3-code MCP tools (`t3_thread_launch` and `create_threads`, directly or via `acp-mcp-call`)'],
   'sync-pstack': ['Node.js 22+ and Git; the Claude Code and Codex CLIs for plugin pins and smoke tests'],
-  'video-transcripts': ['ffmpeg, curl, jq and a signed-in agy (Antigravity CLI)'],
+  'video-transcripts': ['ffmpeg, ffprobe, curl, and jq'],
 };
 
 function walk(dir) {

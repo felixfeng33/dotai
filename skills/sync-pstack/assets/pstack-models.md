@@ -12,7 +12,7 @@ Model and effort tiers (when Antigravity leads interactively in T3 Code):
 - `gemini-4-neon @high`: core coding (`feature`, `refactoring`, `bug-fix`, `perf-issue`, `hillclimb`), all Local CI fixers (never Hydrogen), plans, verdicts, `triage` coding/understanding/fix, UI/visual (`opus @high`), `arena cross-judge pool`, and `interrogate reviewers` (Fable and Neon).
 - `xhigh`: Sol (`codex:gpt-6.2-sol @xhigh`, always), `arena runners` (Sol and Neon), `strongest judgment` (`agy:gemini-4-neon @xhigh` in Antigravity, `opus @xhigh` in Claude Code; only when named or after two `high` attempts fail), 2nd-attempt escalation of a failed Local CI fix, and stuck debugging after `high` fails to crack root cause (or deep architectural pivots).
 
-Swarm workers inherit parent at `high`. A T3 Neon-led panel seats three distinct families via `delegate_task`: `fable @high`, `codex:gpt-6.2-sol @xhigh`, and `agy:gemini-4-neon @high` (arena runners use `agy:gemini-4-neon @xhigh`). A Claude- or Codex-led panel seats `fable`/`opus @high` and `codex:gpt-6.2-sol @xhigh` only. Sol always runs at `@xhigh` with no `or opus` fallback: when Codex is unavailable, out of quota, or refuses the prompt, `seats.mjs` skips the Sol seat and the round continues with the answering seats (owner's word, 2026-11-27). `codex:<model> @<effort>` runs read-only via `node .agents/pstack/cross.mjs`. The arena cross-judge pool is Opus at `high` and (when Antigravity leads) Gemini 4 Neon at `high`. There is no `architect runners` or `how explorer` line: `architect` is pstack's own sketch, with an arena for a large or contested design. Never dispatch sonnet, haiku, pro, flash or flash_lite.
+Swarm workers inherit parent at `high`. A T3 Neon-led panel seats three distinct families via `delegate_task`: `fable @high or opus @high`, `codex:gpt-6.2-sol @xhigh`, and `agy:gemini-4-neon @high` (arena runners use `agy:gemini-4-neon @xhigh`). When `fable @high` hits a usage limit or is unavailable, both T3 `delegate_task` and `seats.mjs` fall back to `opus @high` automatically instead of blocking or skipping. A Claude- or Codex-led panel seats `fable @high or opus @high` and `codex:gpt-6.2-sol @xhigh` only (or chains `gemini-api:gemini-4-neon @high|claude:opus @high|codex:gpt-6.2-sol @xhigh` in `seats.mjs`/`cross.mjs`; set `"geminiApi": false` in `.agents/pstack.local.json` or `PSTACK_GEMINI_API=0` to disable tier 1 without editing sheets). Sol always runs at `@xhigh` with no `or opus` fallback: when Codex is unavailable, out of quota, or refuses the prompt, `seats.mjs` skips the Sol seat and the round continues with the answering seats (owner's word, 2026-11-27). `codex:<model> @<effort>` runs read-only via `node .agents/pstack/cross.mjs`. The arena cross-judge pool is Opus at `high` and (when Antigravity leads) Gemini 4 Neon at `high`. There is no `architect runners` or `how explorer` line: `architect` is pstack's own sketch, with an arena for a large or contested design. Never dispatch sonnet, haiku, pro, flash or flash_lite.
 
 feature, refactoring: inherit-parent
 bug-fix: inherit-parent
@@ -22,10 +22,10 @@ triage coding, triage fix: inherit-parent @high
 judgment and prose: inherit-parent
 strongest judgment: agy:gemini-4-neon @xhigh
 ui, visual: opus @high
-arena runners: fable @high, codex:gpt-6.2-sol @xhigh, agy:gemini-4-neon @xhigh
+arena runners: fable @high or opus @high, codex:gpt-6.2-sol @xhigh, agy:gemini-4-neon @xhigh
 arena cross-judge pool: opus @high, agy:gemini-4-neon @high
 swarm workers: inherit-parent @high
-interrogate reviewers: fable @high, codex:gpt-6.2-sol @xhigh, agy:gemini-4-neon @high
+interrogate reviewers: fable @high or opus @high, codex:gpt-6.2-sol @xhigh, agy:gemini-4-neon @high
 no-comments reviewer: agy:gemini-4-hydrogen @medium
 operator: agy:gemini-4-hydrogen @medium
 local ci fixers: agy:gemini-4-neon @high

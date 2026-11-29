@@ -235,15 +235,13 @@ let moves = 0;
 let declines = 0;
 let outages = 0;
 
-function takeCores() {
-  if (share) return;
-  share = reserve(LAND_WORKERS, 'land.mjs', { first: true });
-}
-
-function dropCores() {
+const takeCores = () => {
+  share ??= reserve(LAND_WORKERS, 'land.mjs', { first: true });
+};
+const dropCores = () => {
   share?.();
   share = null;
-}
+};
 
 function waitOut(tries, note) {
   const wait = OUTAGE_WAITS[tries];
@@ -267,20 +265,22 @@ async function rebaseOntoOrigin() {
 
 async function rebaseFetched() {
   const before = must('rev-parse', 'HEAD');
+  const sideBefore = pair ? cmust('rev-parse', 'HEAD') : null;
   rebase();
-  await restartOnRebasedHelpers(before);
   if (pair) rebase(true);
+  await restartOnRebasedHelpers(before, sideBefore);
   refresh();
 }
 
-// This process runs the helpers it loaded at its start, so when a rebase changes them or the config, the run goes on in a new process that
-// loads the rebased copy. One restart per landing, so helpers that keep changing cannot loop it.
-async function restartOnRebasedHelpers(before) {
+// Re-exec once when either repo's rebase updates helpers or config, after companion rebase restores split helpers.
+async function restartOnRebasedHelpers(before, sideBefore = null) {
   if (process.env.PSTACK_LAND_RESTARTED || helpersDir.startsWith('..') || isAbsolute(helpersDir)) return;
-  if (git('diff', '--quiet', before, 'HEAD', '--', helpersDir, '.agents/pstack.json').status === 0) return;
+  const changed = (run, from) => from && run('diff', '--quiet', from, 'HEAD', '--', helpersDir, '.agents/pstack.json').status !== 0;
+  const script = join(helpersDir, 'land.mjs');
+  if ((!changed(git, before) && !changed(cgit, sideBefore)) || !existsSync(script)) return;
   console.log(`the rebase changed ${helpersDir} or .agents/pstack.json, so land.mjs goes on in a new process that loads the rebased copy`);
   dropCores();
-  const child = spawn(process.execPath, [join(helpersDir, 'land.mjs'), ...rerunArgs], {
+  const child = spawn(process.execPath, [script, ...rerunArgs], {
     stdio: 'inherit',
     env: { ...process.env, PSTACK_LAND_RESTARTED: '1', PSTACK_LAND_SPENT_MS: String(Math.round(elapsed())) },
   });
@@ -587,9 +587,7 @@ const hasPlan = (plan) => Boolean(plan && existsSync(plan));
 
 const sectionUntilNextHeading = (body, name) =>
   body.match(new RegExp(`^## ${name}[ \\t]*\\n([\\s\\S]*?)(?=^## |(?![\\s\\S]))`, 'mu'))?.[1] ?? '';
-function missingSections(body) {
-  return PR_SECTIONS.filter((name) => sectionUntilNextHeading(withoutHtmlComments(body), name).trim() === '');
-}
+const missingSections = (body) => PR_SECTIONS.filter((name) => sectionUntilNextHeading(withoutHtmlComments(body), name).trim() === '');
 
 // The PR body file: the changed dated plan's Markdown (minus YAML frontmatter) when one plan changed, else the commit body.
 function prBody(plan, body) {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -259,4 +259,83 @@ test('landing enters full core pool with PSTACK_LAND_CHECK=1, exits 75 past 55m,
   process.kill(-sig.pid, 'SIGTERM');
   assert.equal(await sigDone, 'SIGTERM');
   await until(() => !isAlive(Number(readFileSync(pidFile, 'utf8'))));
+});
+
+test('land rebases companion before restarting on moved helpers, restarts on companion helper updates, and skips restart when removed', () => {
+  const fixture = trunk();
+  const { dir, remote, clone, message } = fixture;
+  cpSync(HELPERS, join(clone, '.agents/pstack'), { recursive: true });
+  git(clone, 'add', '--all');
+  git(clone, 'commit', '--quiet', '-m', 'install helpers');
+  git(clone, 'push', '--quiet', 'origin', 'HEAD:next');
+  git(clone, 'fetch', '--quiet', 'origin');
+  const { companion } = split(fixture);
+  git(clone, 'config', 'pstack.delivery', 'push');
+
+  // Move .agents/ from public repo to companion repo on origin/next.
+  const marker = join(dir, 'rebased-check');
+  const movedConfig = {
+    ...JSON.parse(readFileSync(join(clone, '.agents/pstack.json'), 'utf8')),
+    landChecks: [`echo from-companion >> ${marker}`],
+  };
+  const pubOther = join(dir, 'pub-move');
+  git(dir, 'clone', '--quiet', '--branch', 'next', remote, pubOther);
+  writeFileSync(join(pubOther, '.gitprivate'), '*.spec\n.agents/\n');
+  git(pubOther, 'rm', '--quiet', '-r', '.agents');
+  git(pubOther, 'add', '.gitprivate');
+  git(pubOther, 'commit', '--quiet', '-m', 'move .agents to companion');
+  git(pubOther, 'push', '--quiet', 'origin', 'HEAD:next');
+
+  const sideOther = join(dir, 'side-move');
+  git(dir, 'clone', '--quiet', '--branch', 'next', companion, sideOther);
+  mkdirSync(join(sideOther, '.agents'), { recursive: true });
+  cpSync(HELPERS, join(sideOther, '.agents/pstack'), { recursive: true });
+  writeFileSync(join(sideOther, '.agents/pstack.json'), JSON.stringify(movedConfig));
+  git(sideOther, 'add', '--all');
+  git(sideOther, 'commit', '--quiet', '-m', 'add .agents in companion');
+  git(sideOther, 'push', '--quiet', 'origin', 'HEAD:next');
+
+  writeFileSync(join(clone, 'a.txt'), 'two\n');
+  writeFileSync(join(clone, 'a.spec'), 'two\n');
+  const moved = spawnSync(process.execPath, ['.agents/pstack/land.mjs', '--message', message(GOOD)], { cwd: clone, encoding: 'utf8', env: ENV });
+  assert.equal(moved.status, 0, moved.stderr);
+  assert.match(moved.stdout, /the rebase changed \.agents\/pstack or \.agents\/pstack\.json, so land\.mjs goes on in a new process/);
+  assert.equal(existsSync(join(clone, '.agents/pstack/land.mjs')), true);
+  assert.equal(readFileSync(marker, 'utf8').trim(), 'from-companion');
+  assert.equal(git(remote, 'show', 'next:a.txt'), 'two');
+  assert.equal(git(companion, 'show', 'next:a.spec'), 'two');
+
+  // Companion-only config update still triggers a re-exec.
+  git(sideOther, 'pull', '--quiet', '--ff-only', 'origin', 'next');
+  const marker2 = join(dir, 'rebased-check-2');
+  const updatedConfig = { ...movedConfig, landChecks: [`echo updated-companion >> ${marker2}`] };
+  writeFileSync(join(sideOther, '.agents/pstack.json'), JSON.stringify(updatedConfig));
+  git(sideOther, 'commit', '--quiet', '-am', 'update companion config');
+  git(sideOther, 'push', '--quiet', 'origin', 'HEAD:next');
+
+  writeFileSync(join(clone, 'a.txt'), 'three\n');
+  const updated = spawnSync(process.execPath, ['.agents/pstack/land.mjs', '--message', message(GOOD)], { cwd: clone, encoding: 'utf8', env: ENV });
+  assert.equal(updated.status, 0, updated.stderr);
+  assert.match(updated.stdout, /the rebase changed \.agents\/pstack or \.agents\/pstack\.json, so land\.mjs goes on in a new process/);
+  assert.equal(readFileSync(marker2, 'utf8').trim(), 'updated-companion');
+
+  // Without a companion restoring land.mjs, deleting it on origin/next does not crash with MODULE_NOT_FOUND.
+  const solo = trunk();
+  cpSync(HELPERS, join(solo.clone, '.agents/pstack'), { recursive: true });
+  git(solo.clone, 'add', '--all');
+  git(solo.clone, 'commit', '--quiet', '-m', 'install helpers');
+  git(solo.clone, 'push', '--quiet', 'origin', 'HEAD:next');
+  git(solo.clone, 'fetch', '--quiet', 'origin');
+  git(solo.clone, 'config', 'pstack.delivery', 'push');
+  const rmOther = join(solo.dir, 'rm-helpers');
+  git(solo.dir, 'clone', '--quiet', '--branch', 'next', solo.remote, rmOther);
+  git(rmOther, 'rm', '--quiet', '-r', '.agents');
+  git(rmOther, 'commit', '--quiet', '-m', 'remove helpers');
+  git(rmOther, 'push', '--quiet', 'origin', 'HEAD:next');
+
+  writeFileSync(join(solo.clone, 'a.txt'), 'two\n');
+  const removed = spawnSync(process.execPath, ['.agents/pstack/land.mjs', '--message', solo.message(GOOD)], { cwd: solo.clone, encoding: 'utf8', env: ENV });
+  assert.equal(removed.status, 0, removed.stderr);
+  assert.doesNotMatch(removed.stdout, /goes on in a new process/);
+  assert.equal(git(solo.remote, 'show', 'next:a.txt'), 'two');
 });

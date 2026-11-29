@@ -28,8 +28,8 @@ test('convertClaudeMcpServer translates http url to serverUrl and preserves stdi
 });
 
 test('DEFAULT_PSTACK_MODELS matches shared pstack-models lanes and omits Opus fallback for Sol', () => {
-  assert.match(DEFAULT_PSTACK_MODELS, /^interrogate reviewers: fable @high, codex:gpt-6\.2-sol @xhigh, agy:gemini-4-neon @high$/mu);
-  assert.match(DEFAULT_PSTACK_MODELS, /^arena runners: fable @high, codex:gpt-6\.2-sol @xhigh, agy:gemini-4-neon @xhigh$/mu);
+  assert.match(DEFAULT_PSTACK_MODELS, /^interrogate reviewers: opus @high, codex:gpt-6\.2-sol @xhigh, agy:gemini-4-neon @high$/mu);
+  assert.match(DEFAULT_PSTACK_MODELS, /^arena runners: opus @high, codex:gpt-6\.2-sol @xhigh, agy:gemini-4-neon @high$/mu);
   assert.match(DEFAULT_PSTACK_MODELS, /^swarm workers: inherit @high$/mu);
   assert.match(DEFAULT_PSTACK_MODELS, /^triage coding, triage fix: inherit @high$/mu);
   assert.match(DEFAULT_PSTACK_MODELS, /^no-comments reviewer: agy:gemini-4-hydrogen @medium$/mu);

@@ -31,11 +31,17 @@ test('DEFAULT_PSTACK_MODELS matches shared pstack-models lanes and omits Opus fa
   assert.match(DEFAULT_PSTACK_MODELS, /^interrogate reviewers: fable @high, codex:gpt-6\.2-sol @xhigh, agy:gemini-4-neon @high$/mu);
   assert.match(DEFAULT_PSTACK_MODELS, /^arena runners: fable @high, codex:gpt-6\.2-sol @xhigh, agy:gemini-4-neon @xhigh$/mu);
   assert.match(DEFAULT_PSTACK_MODELS, /^swarm workers: inherit @high$/mu);
-  assert.match(DEFAULT_PSTACK_MODELS, /^operator, routine local ci: inherit @medium$/mu);
-  assert.match(DEFAULT_PSTACK_MODELS, /^docs, registry, sync: inherit @medium$/mu);
-  assert.match(DEFAULT_PSTACK_MODELS, /^evidence, research: inherit @medium$/mu);
+  assert.match(DEFAULT_PSTACK_MODELS, /^triage coding, triage fix: inherit @high$/mu);
+  assert.match(DEFAULT_PSTACK_MODELS, /^no-comments reviewer: agy:gemini-4-hydrogen @medium$/mu);
+  assert.match(DEFAULT_PSTACK_MODELS, /^operator: agy:gemini-4-hydrogen @medium$/mu);
+  assert.match(DEFAULT_PSTACK_MODELS, /^mechanical local ci: agy:gemini-4-hydrogen @low$/mu);
+  assert.match(DEFAULT_PSTACK_MODELS, /^routine local ci: agy:gemini-4-hydrogen @medium$/mu);
+  assert.match(DEFAULT_PSTACK_MODELS, /^docs, registry, sync: agy:gemini-4-hydrogen @low$/mu);
+  assert.match(DEFAULT_PSTACK_MODELS, /^small lookup: agy:gemini-4-hydrogen @low$/mu);
+  assert.match(DEFAULT_PSTACK_MODELS, /^evidence, research: agy:gemini-4-hydrogen @medium$/mu);
+  assert.match(DEFAULT_PSTACK_MODELS, /^triage classify: agy:gemini-4-hydrogen @medium$/mu);
   assert.match(DEFAULT_PSTACK_MODELS, /^video transcripts: opus @medium$/mu);
-  assert.match(DEFAULT_PSTACK_MODELS, /^clip: agy:gemini-4-neon @medium$/mu);
+  assert.match(DEFAULT_PSTACK_MODELS, /^clip: agy:gemini-4-hydrogen @medium$/mu);
   assert.doesNotMatch(DEFAULT_PSTACK_MODELS, /^(?:arena runners|interrogate reviewers):[^\n]*or opus/mu);
 });
 
@@ -156,8 +162,8 @@ test('apply migrates global Claude MCPs (skipping playwright and project-only MC
   assert.equal(readFileSync(join(home, '.gemini/AGENTS.md'), 'utf8'), '# Global rules\n');
   const modelsMd = readFileSync(join(home, '.gemini/config/pstack-models.md'), 'utf8');
   assert.match(modelsMd, /ui, visual: opus @high/u);
-  assert.match(modelsMd, /operator, routine local ci: inherit @medium/u);
-  assert.match(modelsMd, /clip: agy:gemini-4-neon @medium/u);
+  assert.match(modelsMd, /operator: agy:gemini-4-hydrogen @medium/u);
+  assert.match(modelsMd, /clip: agy:gemini-4-hydrogen @medium/u);
 
   for (const [rel, target] of [
     ['AGENTS.md', join(home, '.gemini/AGENTS.md')],

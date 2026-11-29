@@ -31,7 +31,7 @@ export const DEFAULT_PSTACK_MODELS = `# pstack model configuration (Antigravity)
 
 Antigravity (\`gemini-4-neon @high\`) is the default lead across all projects. Native Antigravity subagents (\`invoke_subagent\`) always use \`inherit\`, never \`pro\`, \`flash\`, or \`flash_lite\`. Route UI and visual work to Claude Opus (\`opus @high\`), and simpler or mechanical lanes to \`gemini-4-hydrogen\` (\`@low\` / \`@medium\`).
 
-Model and effort tiers: \`gemini-4-hydrogen @low\` for mechanical Local CI fixers (\`lint-baseline\`, \`api-reference\`, stale snapshots), simple doc/changelog/registry/sync updates, and small read-only lookups; \`gemini-4-hydrogen @medium\` for larger read-only evidence/research delegates, \`no-comments reviewer\`, \`clip\`, routine non-core \`test-slow\`/\`www\` fixers, and pure mechanical triage classify/link (\`operator\` runs on Hydrogen or Neon \`@medium\`/\`@low\`, manual rotation; \`video transcripts\` uses \`opus @medium\`); \`gemini-4-neon @high\` for core coding (\`feature\`, \`refactoring\`, \`bug-fix\`, \`perf-issue\`, \`hillclimb\`), plans, verdicts, \`plite-test\`/\`plite-browser\` root-cause fixes, \`triage\` coding/understanding/fix, \`arena cross-judge pool\`, and Fable/Neon \`interrogate reviewers\` (\`opus @high\` for UI/visual); \`xhigh\` for Sol (\`codex:gpt-6.2-sol @xhigh\`, always, with no \`or opus\` fallback), \`arena runners\` (Sol and Neon), \`strongest judgment\`, and stuck debugging after \`high\` fails or deep architectural pivots.
+Model and effort tiers: \`gemini-4-hydrogen @low\` for simple doc/changelog/registry/sync updates and small read-only lookups; \`gemini-4-hydrogen @medium\` for larger read-only evidence/research delegates, \`no-comments reviewer\`, \`clip\`, and pure mechanical triage classify/link (\`operator\` runs on Hydrogen or Neon \`@medium\`/\`@low\`, manual rotation; \`video transcripts\` uses \`opus @medium\`); \`gemini-4-neon @high\` for core coding (\`feature\`, \`refactoring\`, \`bug-fix\`, \`perf-issue\`, \`hillclimb\`), all Local CI fixers (never Hydrogen), plans, verdicts, \`triage\` coding/understanding/fix, \`arena cross-judge pool\`, and Fable/Neon \`interrogate reviewers\` (\`opus @high\` for UI/visual); \`xhigh\` for Sol (\`codex:gpt-6.2-sol @xhigh\`, always, with no \`or opus\` fallback), \`arena runners\` (Sol and Neon), \`strongest judgment\`, 2nd-attempt escalation of a failed Local CI fix, and stuck debugging after \`high\` fails or deep architectural pivots.
 
 Panel and arena seats keep multi-family diversity through \`node .agents/pstack/cross.mjs\` when the project has \`sync-pstack\` helpers; otherwise panels run on \`inherit\`. When Codex is unavailable, out of quota, or refuses, skip the Sol seat and continue with the answering seats. Never dispatch \`pro\`, \`flash\`, \`flash_lite\`, \`sonnet\`, or \`haiku\`.
 
@@ -49,8 +49,7 @@ swarm workers: inherit @high
 interrogate reviewers: fable @high, codex:gpt-6.2-sol @xhigh, agy:gemini-4-neon @high
 no-comments reviewer: agy:gemini-4-hydrogen @medium
 operator: agy:gemini-4-hydrogen @medium
-mechanical local ci: agy:gemini-4-hydrogen @low
-routine local ci: agy:gemini-4-hydrogen @medium
+local ci fixers: agy:gemini-4-neon @high
 docs, registry, sync: agy:gemini-4-hydrogen @low
 small lookup: agy:gemini-4-hydrogen @low
 evidence, research: agy:gemini-4-hydrogen @medium

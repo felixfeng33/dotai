@@ -34,8 +34,7 @@ test('DEFAULT_PSTACK_MODELS matches shared pstack-models lanes and omits Opus fa
   assert.match(DEFAULT_PSTACK_MODELS, /^triage coding, triage fix: inherit @high$/mu);
   assert.match(DEFAULT_PSTACK_MODELS, /^no-comments reviewer: agy:gemini-4-hydrogen @medium$/mu);
   assert.match(DEFAULT_PSTACK_MODELS, /^operator: agy:gemini-4-hydrogen @medium$/mu);
-  assert.match(DEFAULT_PSTACK_MODELS, /^mechanical local ci: agy:gemini-4-hydrogen @low$/mu);
-  assert.match(DEFAULT_PSTACK_MODELS, /^routine local ci: agy:gemini-4-hydrogen @medium$/mu);
+  assert.match(DEFAULT_PSTACK_MODELS, /^local ci fixers: agy:gemini-4-neon @high$/mu);
   assert.match(DEFAULT_PSTACK_MODELS, /^docs, registry, sync: agy:gemini-4-hydrogen @low$/mu);
   assert.match(DEFAULT_PSTACK_MODELS, /^small lookup: agy:gemini-4-hydrogen @low$/mu);
   assert.match(DEFAULT_PSTACK_MODELS, /^evidence, research: agy:gemini-4-hydrogen @medium$/mu);

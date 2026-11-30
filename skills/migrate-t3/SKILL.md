@@ -18,7 +18,7 @@ Let `<skill-dir>` be the directory holding this `SKILL.md`.
    This idempotently:
    - Merges curated defaults from `<skill-dir>/assets/t3-defaults.json` into `~/.t3/userdata/settings.json` (Neon lead, Opus fallback, Hydrogen titles, favorites, hidden legacy models, worktree cleanup, semantic branches, device support) and `~/.t3/userdata/client-settings.json` (workflow defaults only), preserving local project UUIDs, microphones, browser profiles, fonts, and existing `providerInstances` `displayName` and `environment` entries.
    - Ensures every `driver: "antigravity"` instance in `providerInstances` sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, preserving existing env entries and flagging instances that set `AGY_ACP_FORCE_FILE_STORAGE` without `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`.
-   - Merges global `mcpServers` from Claude Desktop (`claude_desktop_config.json`) and global Claude Code (`~/.claude.json`, never per-project `projects[cwd].mcpServers`) into `~/.gemini/config/mcp_config.json`, skipping `@playwright/mcp` and `playwright` (T3 uses `preview_*`, `browse`, and Playwright CLI), renaming HTTP/SSE `url` to `serverUrl`, and dropping `type` without overwriting existing entries or printing secrets.
+   - Merges global `mcpServers` from Claude Desktop (`claude_desktop_config.json`) and global Claude Code (`~/.claude.json`, never per-project `projects[cwd].mcpServers`), skipping `@playwright/mcp` and `playwright` (T3 uses `preview_*`, `browse`, and Playwright CLI): stdio (`command`) and header-auth HTTP (`url` + `headers`) servers go into T3's native `~/.t3/userdata/settings.json` `mcpServers` (shared across Antigravity, Claude, and Codex, deduplicating any stdio/header entries out of `~/.gemini/config/mcp_config.json`), while browser-OAuth HTTP servers (`url` without `headers`) merge into `~/.gemini/config/mcp_config.json` as `serverUrl` without overwriting existing entries or printing secrets.
    - Adds `~/.agents/skills` (and `~/.claude/skills` when present) to `~/.gemini/config/skills.json`.
    - Copies `~/.claude/CLAUDE.md` to `~/.gemini/AGENTS.md` when missing or empty.
    - Writes `~/.gemini/config/pstack-models.md` (`gemini-4-neon @high`, `inherit` subagents, `ui, visual: opus @high`, `gemini-4-hydrogen @low`/`@medium` mechanical/routine lanes, 3-family panels with no Opus fallback for Sol) when missing.
@@ -55,9 +55,12 @@ Let `<skill-dir>` be the directory holding this `SKILL.md`.
    - Run `node <skill-dir>/scripts/migrate.mjs --check` and resolve any remaining automatable `todo:` items (if a profile has a non-empty local file conflicting with a symlink, tell the user instead of overwriting it).
    - If the repo has `node tooling/scripts/setup-doctor.mjs` or `node scripts/check-agent-contracts.mjs`, run it and apply any automatable `fix:` lines until it passes (carry any human-only `fix:` lines, such as `mac-watchdog` `sudo` install, into the final checklist).
 
-## Project-only MCPs
+## Global and project MCPs
 
-Keep `~/.gemini/config/mcp_config.json` limited to tools needed in every repository. Scope project-only MCPs (for example Linear or ReUI) in a workspace plugin at `<repo>/.agents/plugins/<name>/` so their tool schemas load only in that repository and do not bloat every other project's prompt prefix:
+Split MCP servers by auth model:
+
+- **Stdio and API-key/header MCPs (global or per-project):** Configure through T3 Code (`t3_mcp_server_update`, passing `projectId` for project-only servers, or `~/.t3/userdata/settings.json` `mcpServers` and `projectSettingsOverrides.<projectId>.mcpServers`). T3 injects these into every Antigravity account, Claude, and Codex session automatically and stores keys in its secret store (`request_secret` or `${ENV_VAR}`), avoiding duplicate configs and per-account `/mcp` setup.
+- **Browser-OAuth MCPs:** T3 `mcpServers` does not run browser OAuth flows yet. Keep global OAuth connectors (such as Slack or Nango) in `~/.gemini/config/mcp_config.json`, and scope project-only OAuth MCPs (such as Linear, PlanetScale, Sentry, or ReUI) in `<repo>/.agents/plugins/<name>/` so their tool schemas load only in that repository and do not bloat every other project's prompt prefix:
 
 - `<repo>/.agents/plugins/<name>/plugin.json`:
   ```json
@@ -77,6 +80,7 @@ Keep `~/.gemini/config/mcp_config.json` limited to tools needed in every reposit
     }
   }
   ```
+- If a remote server also accepts a static Bearer or API-key header, moving it to T3 `mcpServers` via `t3_mcp_server_update` with `request_secret` removes per-account `/mcp` logins across every Antigravity account, Claude, and Codex.
 
 ## Reply with the manual checklist
 
@@ -91,7 +95,7 @@ End your reply with a brief list of what changed plus this exact checklist (omit
 - [ ] **Pair the OpenCode `browse` Chrome extension** (for signed-in Chrome and native clipboard): install from https://chromewebstore.google.com/detail/mfnicocicmmlkpjnaffgihfjhdgjkdjg, run `browse pair`, and paste the pairing code in the extension until `browse status` shows `Extension: connected`.
 - [ ] **Grant `cua-driver` macOS permissions** (for native macOS apps): run `cua-driver permissions grant` and approve Accessibility and Screen Recording for `CuaDriver.app` until `cua-driver permissions status` reports both `true`.
 - [ ] **Import signed-in Chrome profile into T3 Browser (macOS):** System Settings -> Privacy & Security -> Full Disk Access -> enable T3 Code -> quit Chrome (`Cmd+Q`) -> T3 Settings (`Cmd+,`) -> Browser -> Browser profiles -> `+ Add profile` -> Import from Chrome -> allow Keychain (disable Full Disk Access afterward if preferred).
-- [ ] **Complete OAuth for remote MCPs and add connectors:** finish browser OAuth when prompted. Put global connectors in `~/.gemini/config/mcp_config.json` as `{"serverUrl": "..."}`, and put project-only MCPs (such as Linear or ReUI) in `<repo>/.agents/plugins/<name>/{plugin.json,mcp_config.json}`. If you log in via `agy` CLI, re-run `node <skill-dir>/scripts/migrate.mjs --apply` to link `mcp_oauth_tokens.json`.
+- [ ] **Complete OAuth for remote MCPs and add connectors:** finish browser OAuth when prompted. Put stdio and API-key/header MCPs (global or per-project) in T3 Code via `t3_mcp_server_update` so Antigravity, Claude, and Codex share them; keep browser-OAuth connectors in `~/.gemini/config/mcp_config.json` (global) as `{"serverUrl": "..."}` or `<repo>/.agents/plugins/<name>/{plugin.json,mcp_config.json}` (project-only). If you log in via `agy` CLI, re-run `node <skill-dir>/scripts/migrate.mjs --apply` to link `mcp_oauth_tokens.json`.
 - [ ] **Add issue tracker API keys** (such as Linear) in T3 Settings -> Source control & issues.
 - [ ] **Verify in the fresh thread:** run `node .agents/pstack/lead.mjs` (in a pstack repo) and confirm `gemini-4-neon @high`.
 ```

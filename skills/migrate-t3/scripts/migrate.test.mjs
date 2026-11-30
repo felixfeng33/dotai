@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSy
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { convertClaudeMcpServer, DEFAULT_PSTACK_MODELS, runMigration } from './migrate.mjs';
+import { convertClaudeMcpServer, convertT3McpServer, DEFAULT_PSTACK_MODELS, normalizeT3McpName, runMigration } from './migrate.mjs';
 
 function makeEnv() {
   const root = mkdtempSync(join(tmpdir(), 'migrate-t3-'));
@@ -359,4 +359,104 @@ test('apply unions custom favorites and providerModelPreferences without overwri
   const second = runMigration({ apply: true, checkBinaries: false, cwd: repo, home, platform: 'darwin', t3Only: true });
   assert.deepEqual(second.changed, []);
   assert.deepEqual(second.todo, []);
+});
+
+test('convertT3McpServer and normalizeT3McpName select stdio and header-auth HTTP servers while skipping OAuth HTTP and reserved names', () => {
+  assert.deepEqual(convertT3McpServer({ args: ['mcp'], command: '/usr/local/bin/browse', env: { FOO: '1' } }), {
+    args: ['mcp'],
+    command: '/usr/local/bin/browse',
+    env: { FOO: '1' },
+  });
+  assert.deepEqual(
+    convertT3McpServer({ headers: { Authorization: 'Bearer ${GITHUB_TOKEN}' }, serverUrl: 'https://api.githubcopilot.com/mcp/' }),
+    { headers: { Authorization: 'Bearer ${GITHUB_TOKEN}' }, url: 'https://api.githubcopilot.com/mcp/' }
+  );
+  assert.equal(convertT3McpServer({ serverUrl: 'https://mcp.linear.app/mcp' }), null);
+  assert.equal(convertT3McpServer({ type: 'http', url: 'https://mcp.slack.com/mcp' }), null);
+
+  assert.equal(normalizeT3McpName('My_Server.1'), 'my_server-1');
+  assert.equal(normalizeT3McpName('t3-code'), null);
+  assert.equal(normalizeT3McpName('t3-code-direct'), null);
+  assert.equal(normalizeT3McpName('123'), null);
+});
+
+test('apply routes stdio and header-auth MCPs to T3 settings.json, keeps OAuth MCPs in gemini mcp_config.json, deduplicates promoted entries, and checks repo .mcp.json', () => {
+  const { home, repo } = makeEnv();
+
+  mkdirSync(join(home, 'Library/Application Support/Claude'), { recursive: true });
+  writeFileSync(
+    join(home, 'Library/Application Support/Claude/claude_desktop_config.json'),
+    JSON.stringify({
+      mcpServers: {
+        browse: { args: ['mcp'], command: '/Users/test/.local/bin/browse' },
+        github: { headers: { Authorization: 'Bearer ${GITHUB_TOKEN}' }, type: 'http', url: 'https://api.githubcopilot.com/mcp/' },
+        slack: { type: 'http', url: 'https://mcp.slack.com/mcp' },
+      },
+    })
+  );
+
+  mkdirSync(join(home, '.gemini/config'), { recursive: true });
+  writeFileSync(
+    join(home, '.gemini/config/mcp_config.json'),
+    JSON.stringify({
+      mcpServers: {
+        browse: { args: ['mcp'], command: '/Users/test/.local/bin/browse' },
+        nango: { serverUrl: 'https://mcp.nango.dev/mcp' },
+      },
+    })
+  );
+
+  mkdirSync(join(home, '.t3/userdata'), { recursive: true });
+  writeFileSync(
+    join(home, '.t3/userdata/settings.json'),
+    JSON.stringify({
+      mcpServers: {
+        github: {
+          enabled: true,
+          transport: {
+            headers: [{ name: 'Authorization', sensitive: true, value: '', valueRedacted: true }],
+            type: 'http',
+            url: 'https://api.githubcopilot.com/mcp/',
+          },
+        },
+      },
+      projectSettingsOverrides: {
+        'proj-1': {
+          mcpServers: {
+            plate: { command: 'npx', args: ['shadcn@latest', 'mcp'] },
+          },
+        },
+      },
+    })
+  );
+
+  writeFileSync(join(repo, 'AGENTS.md'), '# Repo\n');
+  writeFileSync(
+    join(repo, '.mcp.json'),
+    JSON.stringify({
+      mcpServers: {
+        Sentry: { type: 'http', url: 'https://mcp.sentry.dev/mcp' },
+        localTool: { args: ['serve'], command: 'local-tool' },
+        plate: { args: ['shadcn@latest', 'mcp'], command: 'npx' },
+      },
+    })
+  );
+
+  const applied = runMigration({ apply: true, checkBinaries: false, cwd: repo, home, platform: 'darwin' });
+
+  const settings = JSON.parse(readFileSync(join(home, '.t3/userdata/settings.json'), 'utf8'));
+  assert.deepEqual(settings.mcpServers.browse, { args: ['mcp'], command: '/Users/test/.local/bin/browse' });
+  assert.equal(settings.mcpServers.github.transport.headers[0].valueRedacted, true);
+  assert.equal('slack' in settings.mcpServers, false);
+  assert.equal('nango' in settings.mcpServers, false);
+
+  const geminiMcp = JSON.parse(readFileSync(join(home, '.gemini/config/mcp_config.json'), 'utf8'));
+  assert.deepEqual(geminiMcp.mcpServers, {
+    nango: { serverUrl: 'https://mcp.nango.dev/mcp' },
+    slack: { serverUrl: 'https://mcp.slack.com/mcp' },
+  });
+
+  assert.ok(applied.todo.some((line) => line.includes('t3_mcp_server_update') && line.includes('localtool')));
+  assert.equal(applied.todo.some((line) => line.includes('t3_mcp_server_update') && line.includes('plate')), false);
+  assert.ok(applied.todo.some((line) => line.includes('OAuth MCP server(s) (Sentry)')));
 });

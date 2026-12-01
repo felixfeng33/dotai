@@ -7,7 +7,7 @@
 | Skill | Purpose |
 | --- | --- |
 | [skill-audit](skills/skill-audit/SKILL.md) | Audit custom skills, playbooks, AGENTS.md rules, sync-pstack assets, and pstack overrides for drift, overlap, dead routes, and size-budget bloat across any project or ustack itself. |
-| [test-audit](skills/test-audit/SKILL.md) | Prune low-value, internal, flaky, slow or duplicated tests and bloated CI checks in coherent batches while keeping E2E, public boundary and invariant coverage intact. Not for writing new tests. |
+| [check-audit](skills/check-audit/SKILL.md) | Audit tests, landing speed, Local CI reliability, check tiers, verification hooks, and tooling scripts to cut bloat, flakes, and dead gates while keeping E2E, public boundary, and invariant coverage intact. |
 
 ## Communication (2)
 
@@ -53,6 +53,7 @@ Project rules govern testing, native tools and publication; do not fork an uncha
 
 These skills remain installed when a tool is absent; an unavailable live action or independent review is reported, never marked as passed.
 
+- **check-audit:** Node.js 22+.
 - **cleanup:** Node.js 22+, Git and lsof; a session tool that lists sessions with their folders, or a one-day wait before a worktree counts as unused.
 - **clip:** Bun, ffmpeg and ffprobe; Chromium for playwright-core, which the skill installs on first use.
 - **mac-watchdog:** macOS with launchd, Node.js and the Xcode command line tools for cc; sudo once for the fseventsd watchdog.

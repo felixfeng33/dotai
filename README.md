@@ -1,6 +1,6 @@
 # ustack
 
-Shared skills that the pstack plugin does not cover: test audits (`test-audit`, adapted from openclaw's), skill and override audits (`skill-audit`), video clips and transcripts, and pstack setup and sync (`sync-pstack`). Review runs on pstack's panels with Codex seats, on the work each project's reviews list names.
+Shared skills that the pstack plugin does not cover: check and test audits (`check-audit`, test-pruning core adapted from openclaw's `test-audit`), skill and override audits (`skill-audit`), video clips and transcripts, and pstack setup and sync (`sync-pstack`). Review runs on pstack's panels with Codex seats, on the work each project's reviews list names.
 
 `passwords` owns unattended 1Password login and new-Mac setup. Each owner's
 machine configuration stays in `~/.config/agent-passwords/machines/`, outside
@@ -19,7 +19,7 @@ Read [SKILLS.md](SKILLS.md) for the generated inventory, capability limits and p
 
 ## Install
 
-Install a skill with the Skills CLI, naming the skill and each agent, for example `npx skills add udecode/ustack --skill test-audit --agent codex claude-code`. Project scope is the default; use `--global` only for a user-wide install.
+Install a skill with the Skills CLI, naming the skill and each agent, for example `npx skills add udecode/ustack --skill check-audit --agent codex claude-code`. Project scope is the default; use `--global` only for a user-wide install.
 
 ## Validate
 

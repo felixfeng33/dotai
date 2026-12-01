@@ -28,6 +28,9 @@ why did dispatch run stale code again?
 
   assert.equal(classifyPrompt('go'), 'approval');
   assert.equal(classifyPrompt('Run `verdict pricing-launch` per `.agents/playbooks/verdict.md`.'), 'automated');
+  assert.equal(classifyPrompt('Delegated task node:delegated-task:abc finished'), 'automated');
+  assert.equal(classifyPrompt('[T3 Code: the agent in T3 thread "mcp:1" sent this message, not the user.] SLOT_FREE'), 'automated');
+  assert.equal(classifyPrompt('<t3_code_instructions> truncated prefix'), 'automated');
   assert.equal(classifyPrompt('add a dark mode toggle to settings'), 'request');
 });
 

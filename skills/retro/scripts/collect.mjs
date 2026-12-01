@@ -18,7 +18,7 @@ const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const CMD_TIMEOUT_MS = 20_000;
 
 const AUTO_PROMPT_RE =
-  /^(?:Run `(?:verdict|triage|hygiene)\b|Run (?:focused )?hygiene\b|Assign unowned census|Act as the implementation sub-agent|Local CI found |Read \/|SLOT_FREE\b|FRICTION \[|Fresh-context rollover|You are a read-only|Process queued or code-drifted|Judge zbot friction|Manual beta:)/iu;
+  /^(?:Run `(?:verdict|triage|hygiene)\b|Run (?:focused )?hygiene\b|Assign unowned census|Act as the implementation sub-agent|Local CI found |Read \/|SLOT_FREE\b|FRICTION \[|Fresh-context rollover|You are a read-only|Process queued or code-drifted|Judge zbot friction|Manual beta:|Delegated task |\[T3 Code: the agent in |<t3_code_instructions>)/iu;
 const TRIVIAL_REPLY_RE =
   /^(?:go|ok|y|yes|no|n|sure|continue|proceed|done|thanks|thx|ok go|go all|yes go|looks good|lgtm)[.!?]*$/iu;
 const CORRECTION_RE =
@@ -298,7 +298,7 @@ function collectQueueAndThreads(mainRoot, commonDir, home) {
   const out = {};
   const dispatchScript = path.join(mainRoot, 'tooling/scripts/dispatch.mjs');
   if (existsSync(dispatchScript)) {
-    const res = runCmd(process.execPath, [dispatchScript, '--queue', '--json'], { cwd: mainRoot, timeout: 40_000 });
+    const res = runCmd(process.execPath, [dispatchScript, '--queue', '--json'], { cwd: mainRoot, timeout: 60_000 });
     const p = res.ok ? parseJsonSafe(res.stdout) : null;
     out.dispatch = p
       ? {
@@ -340,7 +340,7 @@ function collectQueueAndThreads(mainRoot, commonDir, home) {
     out.threads = {
       activeByProvider,
       highItemThreads: top
-        .filter((t) => (t.itemCount ?? 0) >= 500)
+        .filter((t) => !t.settled && t.status !== 'completed' && (t.itemCount ?? 0) >= 500)
         .sort((a, b) => (b.itemCount ?? 0) - (a.itemCount ?? 0))
         .slice(0, 8)
         .map((t) => ({ items: t.itemCount, pinned: Boolean(t.pinned), status: t.status, title: t.title })),
@@ -383,14 +383,15 @@ function collectLaunchAgents(mainRoot, home) {
     try { content = readFileSync(path.join(dir, name), 'utf-8'); } catch { continue; }
     if (!content.includes(repoName) && !content.includes('aswap')) continue;
     const label = content.match(/<key>Label<\/key>\s*<string>([^<]+)<\/string>/u)?.[1] ?? name;
-    const paths = [...content.matchAll(/<string>(\/Users\/[^<]+)<\/string>/gu)].map((m) => m[1]);
+    const paths = [...content.matchAll(/<string>(\/Users\/[^<:]+)<\/string>/gu)].map((m) => m[1]);
     const missingPaths = paths.filter((p) => !p.endsWith('.log') && !existsSync(p));
     const logPath = content.match(/<key>StandardErrorPath<\/key>\s*<string>([^<]+)<\/string>/u)?.[1];
     let recentErrors = [];
     if (logPath && existsSync(logPath)) {
       try {
         recentErrors = readFileSync(logPath, 'utf-8').split('\n').slice(-60)
-          .filter((l) => /error|fatal|cannot find|failed|enoent/iu.test(l)).slice(-5);
+          .filter((l) => /(?:\berror\b|\bfatal\b|cannot find|\benoent\b|\bfailed\b)/iu.test(l.replace(/"[a-zA-Z]*[Ff]ail[a-zA-Z]*":\s*0\b/gu, '')))
+          .slice(-5);
       } catch { /* ignore unreadable daemon log */ }
     }
     results.push({ label, missingPaths, recentErrors, state: statusMap.get(label) ?? null });

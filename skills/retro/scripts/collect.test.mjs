@@ -28,6 +28,8 @@ why did dispatch run stale code again?
   assert.equal(classifyPrompt(cleanUserText(wrapped)), 'correction');
 
   assert.equal(classifyPrompt('go'), 'approval');
+  assert.equal(classifyPrompt('ok $retro again'), 'approval');
+  assert.equal(classifyPrompt('/retro'), 'approval');
   assert.equal(classifyPrompt('Run `verdict pricing-launch` per `.agents/playbooks/verdict.md`.'), 'automated');
   assert.equal(classifyPrompt('Delegated task node:delegated-task:abc finished'), 'automated');
   assert.equal(classifyPrompt('[T3 Code: the agent in T3 thread "mcp:1" sent this message, not the user.] SLOT_FREE'), 'automated');

@@ -840,12 +840,12 @@ const sizeOf = (path) => {
 
 const configDir = () => process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude');
 
-function contextFor(repo, main, sessions, now) {
+function contextFor(repo, main, sessions, now, { t3Threads: cachedT3, worktrees: cachedWorktrees } = {}) {
   const projects = join(configDir(), 'projects');
-  const worktrees = listWorktrees(main);
+  const worktrees = cachedWorktrees ?? listWorktrees(main);
   const t3Root = t3WorktreesRoot();
   const hasT3 = worktrees.some((entry) => within(entry.path, t3Root));
-  const t3Threads = hasT3 ? loadT3Threads(main) : null;
+  const t3Threads = cachedT3 !== undefined ? cachedT3 : hasT3 ? loadT3Threads(main) : null;
   return { codex: codexCwds(now), cwds: processCwds(), here: [real(repo), real(process.cwd())], now, projects, sessions, t3Threads, worktrees };
 }
 
@@ -946,27 +946,30 @@ function writtenSince(main, item, started) {
   return Math.max(meta, files, ignoredWork(main, item.path, { root: runRoot(main), compare: false }).changed) >= started;
 }
 
-function removeFolder(main, item) {
-  // git refuses to remove a folder without its .git link but drops the record of a gone one.
-  if (item.unlinked) rmSync(item.path, { force: true, recursive: true });
+function fastRm(target) {
+  if (!existsSync(target)) return;
+  if (process.platform !== 'win32' && existsSync('/bin/rm')) {
+    const res = spawnSync('/bin/rm', ['-rf', '--', target], { stdio: 'ignore' });
+    if (res.status === 0 && !existsSync(target)) return;
+  }
+  rmSync(target, { force: true, recursive: true });
+}
+
+function removeFolder(main, item, { prune = true } = {}) {
+  // Detach companion metadata before deleting, then native rm -rf + git worktree prune.
   if (item.kind === 'worktree') {
     const companion = companionOf(main);
     if (companion?.dir && companion.detach && existsSync(join(item.path, companion.dir))) execSync(companion.detach, { cwd: item.path, stdio: ['ignore', 'pipe', 'pipe'] });
-    try {
-      git(main, ['worktree', 'remove', '--force', item.path]);
-    } catch (error) {
-      // git drops the registration even when it fails to delete the folder, so
-      // rmSync finishes that folder; a refusal keeps the registration and throws.
-      if (listWorktrees(main).some((entry) => entry.path === item.path)) throw error;
-    }
   }
-  rmSync(item.path, { force: true, recursive: true });
+  fastRm(item.path);
+  if (existsSync(item.path)) throw new Error(`could not remove ${item.path}`);
+  if (item.kind === 'worktree' && prune) git(main, ['worktree', 'prune']);
 }
 
 const usageNow = (main, entry, context) => usageVerdict(usageFacts(main, entry, { ...context, cwds: processCwds() }));
 
-function rejudgeWorktree(repo, main, sessions, path) {
-  const context = contextFor(repo, main, sessions, Date.now());
+function rejudgeWorktree(repo, main, sessions, path, cached) {
+  const context = contextFor(repo, main, sessions, Date.now(), cached);
   const entry = context.worktrees.find((each) => each.path === path);
   if (!entry) return ['ask', 'git no longer lists it'];
   const verdict = judgeWorktree(main, entry, context);
@@ -974,23 +977,27 @@ function rejudgeWorktree(repo, main, sessions, path) {
   return usageNow(main, entry, context) ?? verdict;
 }
 
-export function deleteSafe({ repo, sessions = [], now = Date.now() }) {
+export function deleteSafe({ repo, sessions = [], now = Date.now(), sizes = false }) {
   const { main, items } = scan({ repo, sessions, sizes: false, now });
   const expired = dropStaleSaves(main, now);
   const removed = [];
   const run = runFolders(main, Date.now());
+  const worktrees = listWorktrees(main);
+  const t3Root = t3WorktreesRoot();
+  const cachedT3 = worktrees.some((entry) => within(entry.path, t3Root)) ? loadT3Threads(main) : null;
+  let removedWorktrees = 0;
   for (const item of items.filter((each) => each.verdict === 'safe')) {
     if (item.kind === 'run') {
-      const facts = runFacts(item.path, contextFor(repo, main, sessions, Date.now()), run);
+      const facts = runFacts(item.path, contextFor(repo, main, sessions, Date.now(), { t3Threads: cachedT3, worktrees }), run);
       const [verdict, reason, action] = classifyRun(facts) ?? ['keep', 'nothing left to remove'];
       if (verdict !== 'safe') {
         Object.assign(item, { verdict, reason: `kept at removal: ${reason}` });
         continue;
       }
-      Object.assign(item, { action, reason, bytes: runBytes(item.path, action, facts.builds) });
+      Object.assign(item, { action, reason, bytes: sizes ? runBytes(item.path, action, facts.builds) : null });
       try {
         if (action === 'expire') item.patches = facts.repos.map((repo) => savePatch(repo, join(cleanupDir(main), `${saveName(repo)}.patch`))).filter(Boolean);
-        for (const path of action === 'strip' ? facts.builds : [item.path]) rmSync(path, { force: true, recursive: true });
+        for (const path of action === 'strip' ? facts.builds : [item.path]) fastRm(path);
       } catch (error) {
         Object.assign(item, { verdict: 'ask', reason: `removal failed: ${String(error.message).split('\n')[0]}` });
         continue;
@@ -1012,8 +1019,9 @@ export function deleteSafe({ repo, sessions = [], now = Date.now() }) {
       removed.push(item);
       continue;
     }
-    item.bytes = sizeOf(item.path);
-    const [verdict, reason] = item.kind === 'cache' ? classifyCache(cacheFacts(item.path, Date.now(), item.inMain)) : rejudgeWorktree(repo, main, sessions, item.path);
+    item.bytes = sizes ? sizeOf(item.path) : null;
+    const cached = { t3Threads: cachedT3, worktrees };
+    const [verdict, reason] = item.kind === 'cache' ? classifyCache(cacheFacts(item.path, Date.now(), item.inMain)) : rejudgeWorktree(repo, main, sessions, item.path, cached);
     if (verdict !== 'safe') {
       Object.assign(item, { verdict, reason: `kept at removal: ${reason}` });
       continue;
@@ -1021,8 +1029,8 @@ export function deleteSafe({ repo, sessions = [], now = Date.now() }) {
     try {
       if (item.kind === 'worktree') {
         const started = Date.now();
-        saveWork(main, item, listWorktrees(main).find((each) => each.path === item.path));
-        const again = rejudgeWorktree(repo, main, sessions, item.path);
+        saveWork(main, item, worktrees.find((each) => each.path === item.path));
+        const again = rejudgeWorktree(repo, main, sessions, item.path, cached);
         const kept = again[0] !== 'safe' ? again : writtenSince(main, item, started) ? ['keep', 'something wrote it while the scan saved it'] : null;
         if (kept) {
           if (item.saved && existsSync(item.path)) {
@@ -1033,13 +1041,15 @@ export function deleteSafe({ repo, sessions = [], now = Date.now() }) {
           continue;
         }
       }
-      removeFolder(main, item);
+      removeFolder(main, item, { prune: false });
+      if (item.kind === 'worktree') removedWorktrees += 1;
     } catch (error) {
       Object.assign(item, { verdict: 'ask', reason: `removal failed: ${String(error.message).split('\n')[0]}` });
       continue;
     }
     removed.push(item);
   }
+  if (removedWorktrees > 0) git(main, ['worktree', 'prune']);
   return { main, items, removed, expired };
 }
 
@@ -1189,7 +1199,10 @@ function render({ items, removed, expired }) {
     return sized.length === 0 ? `${group.length}` : `${group.length} (${gib(sized.reduce((sum, item) => sum + item.bytes, 0))})`;
   };
   lines.push('', `safe ${total('safe')}, ask ${total('ask')}, keep ${total('keep')}`);
-  if (removed) lines.push(`removed ${removed.length} items, ${gib(removed.reduce((sum, item) => sum + (item.bytes ?? 0), 0))} by du, which counts shared hard links and APFS clones again`);
+  if (removed) {
+    const sized = removed.filter((item) => item.bytes !== null);
+    lines.push(sized.length > 0 ? `removed ${removed.length} items, ${gib(sized.reduce((sum, item) => sum + item.bytes, 0))} by du, which counts shared hard links and APFS clones again` : `removed ${removed.length} items`);
+  }
   const saved = (removed ?? []).filter((item) => item.saved);
   if (saved.length > 0) lines.push(`saved what ${saved.length} worktrees alone held, one folder each, in ${dirname(saved[0].saved)}`);
   const clones = (removed ?? []).flatMap((item) => item.patches ?? []);

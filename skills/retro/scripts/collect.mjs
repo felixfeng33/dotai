@@ -27,13 +27,13 @@ const CMD_TIMEOUT_MS = 20_000;
 const AUTO_PROMPT_RE =
   /^(?:Run `(?:verdict|triage|hygiene)\b|Run (?:focused )?hygiene\b|Assign unowned census|Act as the implementation sub-agent|Local CI found |Read \/|SLOT_FREE\b|FRICTION \[|Fresh-context rollover|You are a read-only|Process queued or code-drifted|Judge zbot friction|Manual beta:|Delegated task |\[T3 Code:|<t3_code_instructions>)/iu;
 const TRIVIAL_REPLY_RE =
-  /^(?:go|ok|y|yes|no|n|sure|continue|proceed|done|thanks|thx|ok go|go all|yes go|looks good|lgtm)[.!?]*$/iu;
+  /^(?:go|ok|y|yes|no|n|sure|continue|proceed|done|thanks|thx|ok go|go all|yes go|looks good|lgtm|(?:ok\s+)?[/$]retro(?:\s+\S+)?)[.!?]*$/iu;
 const CORRECTION_RE =
   /\b(?:again|still|why\b|stop|don'?t|never|wrong|broken|stuck|clean|miss(?:ed)?|fix|ouch|is that true|repeat|repeated|not working|fail(?:ed|ing)?|timeout|stale|duplicate|too slow|bloat|loop|should we|hhf|harsh honest)\b/iu;
 
 const runCmd = (cmd, args, { cwd, timeout = CMD_TIMEOUT_MS } = {}) => {
   const res = spawnSync(cmd, args, { cwd, encoding: 'utf-8', maxBuffer: 16 << 20, timeout });
-  return { ok: res.status === 0 && !res.error, stderr: (res.stderr ?? '').trim(), stdout: (res.stdout ?? '').trim() };
+  return { error: res.error?.code || res.error?.message || null, ok: res.status === 0 && !res.error, stderr: (res.stderr ?? '').trim(), stdout: (res.stdout ?? '').trim(), timedOut: res.error?.code === 'ETIMEDOUT' };
 };
 
 const readJsonSafe = (file, fallback = null) => {
@@ -408,14 +408,16 @@ function collectLaunchAgents(mainRoot, home) {
 
 function collectSiblingScanners(targetRoot) {
   const out = {};
-  const runScanner = (rel) => {
+  const runScanner = (rel, timeout = 90_000) => {
     const full = path.join(SKILLS_ROOT, rel);
     if (!existsSync(full)) return null;
-    const res = runCmd(process.execPath, [full, targetRoot, '--json'], { timeout: 60_000 });
-    return res.ok ? parseJsonSafe(res.stdout) : null;
+    const res = runCmd(process.execPath, [full, targetRoot, '--json'], { timeout });
+    if (!res.ok) return { _failed: { error: res.error || res.stderr.split('\n')[0] || 'failed', timedOut: Boolean(res.timedOut) } };
+    return parseJsonSafe(res.stdout) ?? { _failed: { error: 'invalid-json', timedOut: false } };
   };
-  const check = runScanner('check-audit/scripts/audit.mjs');
-  if (check) {
+  const check = runScanner('check-audit/scripts/audit.mjs', 60_000);
+  if (check?._failed) out.checkAudit = check._failed;
+  else if (check) {
     out.checkAudit = {
       alwaysGen: (check.landing?.alwaysGenerated ?? []).length,
       events: check.events?.counts ?? null,
@@ -427,15 +429,16 @@ function collectSiblingScanners(targetRoot) {
       zeroCallerScripts: (check.scripts?.zeroCaller ?? []).length,
     };
   }
-  const skill = runScanner('skill-audit/scripts/audit.mjs');
-  if (skill) {
-    const budgets = Array.isArray(skill.sizeBudgets) ? skill.sizeBudgets : [];
+  const skill = runScanner('skill-audit/scripts/audit.mjs', 90_000);
+  if (skill?._failed) out.skillAudit = skill._failed;
+  else if (skill) {
+    const sb = skill.sizeBudgets;
     out.skillAudit = {
-      overBudget: budgets.filter((b) => b.over || (b.bytes && b.max && b.bytes > b.max)).length,
+      overBudget: Array.isArray(sb?.over) ? sb.over.length : Array.isArray(sb) ? sb.filter((b) => b.over || (b.bytes && b.max && b.bytes > b.max)).length : 0,
       overlaps: (skill.overlaps ?? []).length,
       oversizedScripts: (skill.oversizedScripts ?? []).length,
       retiredRefs: (skill.retiredRefs ?? []).length,
-      unmarkedRules: (skill.unmarkedRules ?? []).length,
+      unmarkedRules: Array.isArray(skill.unmarkedRules) ? skill.unmarkedRules.length : 0,
     };
   }
   return out;

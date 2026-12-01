@@ -1,0 +1,483 @@
+#!/usr/bin/env node
+// Deterministic telemetry collector for the out-of-the-loop /retro skill.
+// Gathers owner prompts/corrections, git/queue yield, cross-repo launchd glue,
+// step timings, and sibling ustack scanner summaries in one JSON payload.
+
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SKILLS_ROOT = path.resolve(HERE, '../..');
+const DEFAULT_DAYS = 7;
+const MAX_PROMPTS = 40;
+const MAX_SCAN_FILES = 160;
+const MAX_FILE_BYTES = 16 * 1024 * 1024;
+const CMD_TIMEOUT_MS = 20_000;
+
+const AUTO_PROMPT_RE =
+  /^(?:Run `(?:verdict|triage|hygiene)\b|Run (?:focused )?hygiene\b|Assign unowned census|Act as the implementation sub-agent|Local CI found |Read \/|SLOT_FREE\b|FRICTION \[|Fresh-context rollover|You are a read-only|Process queued or code-drifted|Judge zbot friction|Manual beta:)/iu;
+const TRIVIAL_REPLY_RE =
+  /^(?:go|ok|y|yes|no|n|sure|continue|proceed|done|thanks|thx|ok go|go all|yes go|looks good|lgtm)[.!?]*$/iu;
+const CORRECTION_RE =
+  /\b(?:again|still|why\b|stop|don'?t|never|wrong|broken|stuck|clean|miss(?:ed)?|fix|ouch|is that true|repeat|repeated|not working|fail(?:ed|ing)?|timeout|stale|duplicate|too slow|bloat|loop|should we|hhf|harsh honest)\b/iu;
+
+const runCmd = (cmd, args, { cwd, timeout = CMD_TIMEOUT_MS } = {}) => {
+  const res = spawnSync(cmd, args, { cwd, encoding: 'utf-8', maxBuffer: 16 << 20, timeout });
+  return { ok: res.status === 0 && !res.error, stderr: (res.stderr ?? '').trim(), stdout: (res.stdout ?? '').trim() };
+};
+
+const readJsonSafe = (file, fallback = null) => {
+  if (!existsSync(file)) return fallback;
+  try { return JSON.parse(readFileSync(file, 'utf-8')); } catch { return fallback; }
+};
+
+const parseJsonSafe = (text, fallback = null) => {
+  try { return JSON.parse(text); } catch { return fallback; }
+};
+
+export function cleanUserText(raw) {
+  if (typeof raw !== 'string') return '';
+  const lower = raw.match(/<user_request>([\s\S]*?)<\/user_request>/u);
+  const upper = raw.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/u);
+  const text = lower ? lower[1] : upper ? upper[1] : raw;
+  return text
+    .replace(/<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>/gu, '')
+    .replace(/<t3_context[^>]*>[\s\S]*?<\/t3_context>/gu, '')
+    .replace(/<runtime_info>[\s\S]*?<\/runtime_info>/gu, '')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gu, '')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gu, '')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gu, '')
+    .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+export function classifyPrompt(text) {
+  if (!text) return 'empty';
+  if (AUTO_PROMPT_RE.test(text)) return 'automated';
+  if (TRIVIAL_REPLY_RE.test(text)) return 'approval';
+  if (CORRECTION_RE.test(text)) return 'correction';
+  return 'request';
+}
+
+export function extractPromptsFromJsonl(
+  text,
+  { runtime, sinceMs, sourceFile } = {}
+) {
+  const out = [];
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    if (runtime === 'antigravity' && !line.includes('"USER_INPUT"')) continue;
+    if (runtime === 'claude' && !line.includes('"type":"user"')) continue;
+    if (runtime === 'codex' && !line.includes('"user_message"')) continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+
+    let raw = '';
+    let ts = Number.NaN;
+    if (runtime === 'antigravity') {
+      if (row.type !== 'USER_INPUT' || row.source !== 'USER_EXPLICIT') continue;
+      raw = typeof row.content === 'string' ? row.content : '';
+      ts = Date.parse(row.created_at ?? '');
+    } else if (runtime === 'claude') {
+      if (row.type !== 'user' || row.isMeta || row.isCompactSummary) continue;
+      const content = row.message?.content ?? row.content;
+      raw =
+        typeof content === 'string'
+          ? content
+          : Array.isArray(content)
+            ? content
+                .filter((p) => p?.type === 'text' && typeof p.text === 'string')
+                .map((p) => p.text)
+                .join('\n')
+            : '';
+      ts = Date.parse(row.timestamp ?? '');
+    } else if (runtime === 'codex') {
+      if (row.type !== 'event_msg' || row.payload?.type !== 'user_message') {
+        continue;
+      }
+      raw = String(row.payload.message ?? '');
+      ts = Date.parse(row.timestamp ?? '');
+    }
+
+    if (Number.isFinite(sinceMs) && Number.isFinite(ts) && ts < sinceMs) {
+      continue;
+    }
+    const cleaned = cleanUserText(raw);
+    const kind = classifyPrompt(cleaned);
+    if (kind === 'empty' || kind === 'automated') continue;
+    out.push({
+      at: Number.isFinite(ts) ? new Date(ts).toISOString() : null,
+      kind,
+      runtime,
+      source: sourceFile ? path.basename(path.dirname(sourceFile)) : runtime,
+      text: cleaned.slice(0, 260),
+    });
+  }
+  return out;
+}
+
+const listRecentTranscripts = (home, sinceMs) => {
+  const files = [];
+  const push = (file, runtime) => {
+    try {
+      const st = statSync(file);
+      if (st.isFile() && st.mtimeMs >= sinceMs && st.size <= MAX_FILE_BYTES) {
+        files.push({ file, mtimeMs: st.mtimeMs, runtime });
+      }
+    } catch {
+      // Skip unreadable or vanished transcript files.
+    }
+  };
+
+  const agyRoots = [path.join(home, '.gemini/antigravity/brain')];
+  const t3Providers = path.join(home, '.t3/userdata/providers/antigravity');
+  if (existsSync(t3Providers)) {
+    for (const e of readdirSync(t3Providers, { withFileTypes: true })) {
+      if (e.isDirectory()) {
+        agyRoots.push(path.join(t3Providers, e.name, 'antigravity-acp/brain'));
+      }
+    }
+  }
+  for (const root of agyRoots) {
+    if (!existsSync(root)) continue;
+    for (const e of readdirSync(root, { withFileTypes: true })) {
+      if (e.isDirectory()) {
+        push(path.join(root, e.name, '.system_generated/logs/transcript.jsonl'), 'antigravity');
+      }
+    }
+  }
+
+  const claudeProjects = path.join(home, '.claude/projects');
+  if (existsSync(claudeProjects)) {
+    for (const proj of readdirSync(claudeProjects, { withFileTypes: true })) {
+      if (!proj.isDirectory()) continue;
+      const dir = path.join(claudeProjects, proj.name);
+      for (const f of readdirSync(dir)) {
+        if (f.endsWith('.jsonl')) push(path.join(dir, f), 'claude');
+      }
+    }
+  }
+
+  const codexSessions = path.join(home, '.codex/sessions');
+  if (existsSync(codexSessions)) {
+    const walk = (dir, depth = 0) => {
+      if (depth > 4) return;
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) walk(full, depth + 1);
+        else if (e.name.endsWith('.jsonl')) push(full, 'codex');
+      }
+    };
+    walk(codexSessions);
+  }
+
+  return files.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, MAX_SCAN_FILES);
+};
+
+export function collectOwnerPrompts(targetRoot, { home = homedir(), sinceMs } = {}) {
+  const repoName = path.basename(targetRoot);
+  const esc = repoName.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  const matcher = new RegExp(`(?:[/-]${esc})(?:[/\\\\"'\\s,.:;)]|$)`, 'u');
+  const transcripts = listRecentTranscripts(home, sinceMs);
+  const all = [];
+  let matchedTranscripts = 0;
+
+  for (const { file, runtime } of transcripts) {
+    let text;
+    try {
+      text = readFileSync(file, 'utf-8');
+    } catch {
+      continue;
+    }
+    if (!matcher.test(file) && !matcher.test(text.slice(0, 12_000))) continue;
+    matchedTranscripts += 1;
+    all.push(...extractPromptsFromJsonl(text, { runtime, sinceMs, sourceFile: file }));
+  }
+
+  all.sort((a, b) => (b.at ?? '').localeCompare(a.at ?? ''));
+  const counts = { approval: 0, correction: 0, request: 0 };
+  for (const entry of all) counts[entry.kind] = (counts[entry.kind] ?? 0) + 1;
+  return {
+    counts,
+    matchedTranscripts,
+    recentCorrections: all.filter((e) => e.kind === 'correction').slice(0, MAX_PROMPTS),
+    recentRequests: all.filter((e) => e.kind === 'request').slice(0, 20),
+  };
+}
+
+export function summarizeGitLog(rawLog, rawNumstat = '') {
+  const types = {};
+  let total = 0;
+  let reverts = 0;
+  for (const line of rawLog.split('\n').filter(Boolean)) {
+    total += 1;
+    const subj = line.replace(/^[0-9a-f]+\s+/u, '');
+    if (/^revert\b/iu.test(subj)) reverts += 1;
+    const m = subj.match(/^([a-z]+)(?:\([^)]*\))?!?:/iu);
+    const kind = m ? m[1].toLowerCase() : 'other';
+    types[kind] = (types[kind] ?? 0) + 1;
+  }
+
+  const dirs = new Map();
+  for (const line of rawNumstat.split('\n')) {
+    const parts = line.split('\t');
+    if (parts.length < 3) continue;
+    const segs = parts[2].split('/');
+    const area = segs.length >= 2 ? `${segs[0]}/${segs[1]}` : segs[0];
+    dirs.set(area, (dirs.get(area) ?? 0) + 1);
+  }
+  const hotAreas = [...dirs.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([area, touches]) => ({ area, touches }));
+  return { hotAreas, reverts, total, types };
+}
+
+function collectGitYield(repoRoot, days) {
+  const log = runCmd('git', ['log', `--since=${days} days ago`, '--no-merges', '--format=%h %s'], { cwd: repoRoot });
+  const stat = runCmd('git', ['log', `--since=${days} days ago`, '--no-merges', '--numstat', '--format='], { cwd: repoRoot });
+  const wt = runCmd('git', ['worktree', 'list', '--porcelain'], { cwd: repoRoot });
+  const worktrees = wt.ok
+    ? wt.stdout.split('\n\n').filter(Boolean).map((block) => {
+        const wtPath = block.match(/^worktree (.+)$/mu)?.[1] ?? '';
+        return { missing: wtPath ? !existsSync(wtPath) : false, path: wtPath };
+      })
+    : [];
+  return {
+    ...summarizeGitLog(log.stdout, stat.stdout),
+    missingWorktrees: worktrees.filter((w) => w.missing).map((w) => w.path),
+    worktreeCount: worktrees.length,
+  };
+}
+
+function collectCheckTimings(commonDir, sinceMs) {
+  const file = path.join(commonDir, 'plate-check-steps.jsonl');
+  if (!existsSync(file)) return null;
+  const byStep = new Map();
+  for (const line of readFileSync(file, 'utf-8').split('\n')) {
+    if (!line.trim()) continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const ts = Date.parse(row.at ?? '');
+    if (Number.isFinite(ts) && ts < sinceMs) continue;
+    const step = row.step ?? 'unknown';
+    const cur = byStep.get(step) ?? { fails: 0, maxSec: 0, runs: 0, totalSec: 0 };
+    const sec = Number(row.seconds ?? 0) || 0;
+    cur.runs += 1;
+    cur.totalSec += sec;
+    if (sec > cur.maxSec) cur.maxSec = sec;
+    if (Number(row.exit ?? 0) !== 0) cur.fails += 1;
+    byStep.set(step, cur);
+  }
+  const rows = [...byStep.entries()].map(([step, s]) => ({
+    avgSec: Math.round((s.totalSec / s.runs) * 10) / 10,
+    fails: s.fails,
+    maxSec: Math.round(s.maxSec * 10) / 10,
+    runs: s.runs,
+    step,
+  }));
+  return {
+    mostFailing: rows.filter((r) => r.fails > 0).sort((a, b) => b.fails - a.fails).slice(0, 8),
+    slowest: [...rows].sort((a, b) => b.avgSec - a.avgSec).slice(0, 8),
+  };
+}
+
+function collectQueueAndThreads(mainRoot, commonDir, home) {
+  const out = {};
+  const dispatchScript = path.join(mainRoot, 'tooling/scripts/dispatch.mjs');
+  if (existsSync(dispatchScript)) {
+    const res = runCmd(process.execPath, [dispatchScript, '--queue', '--json'], { cwd: mainRoot, timeout: 40_000 });
+    const p = res.ok ? parseJsonSafe(res.stdout) : null;
+    out.dispatch = p
+      ? {
+          activeCount: p.activeCount,
+          activeWorkers: p.activeWorkers,
+          maxAutoStart: p.maxAutoStart,
+          orangeCount: p.orangeCount,
+          paused: p.paused,
+          providerPool: p.providerPool,
+          queueCount: p.queue?.length ?? 0,
+          queueHead: (p.queue ?? []).slice(0, 10),
+          reason: p.reason,
+        }
+      : { error: res.stderr || res.stdout || 'dispatch --queue failed' };
+  }
+
+  const localCiState = readJsonSafe(path.join(commonDir, 'plate-local-ci/state.json'));
+  if (localCiState) {
+    out.localCi = {
+      green: localCiState.green?.slice(0, 10) ?? null,
+      red: Object.entries(localCiState.red ?? {}).filter(([, v]) => Boolean(v)).map(([k]) => k),
+      tip: localCiState.tip?.slice(0, 10) ?? null,
+    };
+  }
+
+  const t3Res = runCmd('t3', ['thread', 'list', '--project', mainRoot, '--json']);
+  const t3Parsed = t3Res.ok ? parseJsonSafe(t3Res.stdout) : null;
+  if (t3Parsed) {
+    const top = (Array.isArray(t3Parsed) ? t3Parsed : (t3Parsed.threads ?? [])).filter(
+      (t) => !t.parentThreadId && !t.archived
+    );
+    const activeByProvider = {};
+    for (const t of top) {
+      if (['running', 'waiting', 'queued'].includes(t.status)) {
+        const p = t.providerInstanceId ?? 'unknown';
+        activeByProvider[p] = (activeByProvider[p] ?? 0) + 1;
+      }
+    }
+    out.threads = {
+      activeByProvider,
+      highItemThreads: top
+        .filter((t) => (t.itemCount ?? 0) >= 500)
+        .sort((a, b) => (b.itemCount ?? 0) - (a.itemCount ?? 0))
+        .slice(0, 8)
+        .map((t) => ({ items: t.itemCount, pinned: Boolean(t.pinned), status: t.status, title: t.title })),
+      orangeWaiting: top
+        .filter((t) => !t.settled && (t.title ?? '').trimStart().startsWith('🟠'))
+        .map((t) => t.title),
+      runningCount: top.filter((t) => ['running', 'waiting', 'queued'].includes(t.status)).length,
+    };
+  }
+
+  const aswapBin = path.join(home, '.local/bin/aswap');
+  const aswapRes = existsSync(aswapBin) ? runCmd(aswapBin, ['--status', '--json']) : null;
+  const aswapParsed = aswapRes?.ok ? parseJsonSafe(aswapRes.stdout) : null;
+  if (aswapParsed) {
+    out.providers = {
+      activeInstanceId: aswapParsed.activeInstanceId ?? null,
+      instances: (aswapParsed.instances ?? []).map((i) => ({ id: i.instanceId, manualOnly: Boolean(i.manualOnly), status: i.status })),
+    };
+  }
+  return out;
+}
+
+function collectLaunchAgents(mainRoot, home) {
+  const dir = path.join(home, 'Library/LaunchAgents');
+  if (!existsSync(dir)) return [];
+  const repoName = path.basename(mainRoot);
+  const statusMap = new Map();
+  const listRes = runCmd('launchctl', ['list']);
+  if (listRes.ok) {
+    for (const line of listRes.stdout.split('\n').slice(1)) {
+      const [pid, exitCode, label] = line.trim().split(/\s+/u);
+      if (label) statusMap.set(label, { exitCode: Number(exitCode), pid });
+    }
+  }
+
+  const results = [];
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith('.plist')) continue;
+    let content;
+    try { content = readFileSync(path.join(dir, name), 'utf-8'); } catch { continue; }
+    if (!content.includes(repoName) && !content.includes('aswap')) continue;
+    const label = content.match(/<key>Label<\/key>\s*<string>([^<]+)<\/string>/u)?.[1] ?? name;
+    const paths = [...content.matchAll(/<string>(\/Users\/[^<]+)<\/string>/gu)].map((m) => m[1]);
+    const missingPaths = paths.filter((p) => !p.endsWith('.log') && !existsSync(p));
+    const logPath = content.match(/<key>StandardErrorPath<\/key>\s*<string>([^<]+)<\/string>/u)?.[1];
+    let recentErrors = [];
+    if (logPath && existsSync(logPath)) {
+      try {
+        recentErrors = readFileSync(logPath, 'utf-8').split('\n').slice(-60)
+          .filter((l) => /error|fatal|cannot find|failed|enoent/iu.test(l)).slice(-5);
+      } catch { /* ignore unreadable daemon log */ }
+    }
+    results.push({ label, missingPaths, recentErrors, state: statusMap.get(label) ?? null });
+  }
+  return results;
+}
+
+function collectSiblingScanners(targetRoot) {
+  const out = {};
+  const runScanner = (rel) => {
+    const full = path.join(SKILLS_ROOT, rel);
+    if (!existsSync(full)) return null;
+    const res = runCmd(process.execPath, [full, targetRoot, '--json'], { timeout: 60_000 });
+    return res.ok ? parseJsonSafe(res.stdout) : null;
+  };
+  const check = runScanner('check-audit/scripts/audit.mjs');
+  if (check) {
+    out.checkAudit = {
+      alwaysGen: (check.landing?.alwaysGenerated ?? []).length,
+      events: check.events?.counts ?? null,
+      landChecks: (check.landing?.landChecks ?? []).length,
+      missingHookScripts: (check.hooks?.missingScripts ?? []).length,
+      oversizedScripts: (check.scripts?.oversized ?? []).length,
+      parityGaps: (check.hooks?.parityGaps ?? []).length,
+      topFailingSteps: (check.events?.topFailingSteps ?? []).slice(0, 6),
+      zeroCallerScripts: (check.scripts?.zeroCaller ?? []).length,
+    };
+  }
+  const skill = runScanner('skill-audit/scripts/audit.mjs');
+  if (skill) {
+    const budgets = Array.isArray(skill.sizeBudgets) ? skill.sizeBudgets : [];
+    out.skillAudit = {
+      overBudget: budgets.filter((b) => b.over || (b.bytes && b.max && b.bytes > b.max)).length,
+      overlaps: (skill.overlaps ?? []).length,
+      oversizedScripts: (skill.oversizedScripts ?? []).length,
+      retiredRefs: (skill.retiredRefs ?? []).length,
+      unmarkedRules: (skill.unmarkedRules ?? []).length,
+    };
+  }
+  return out;
+}
+
+export function collectRetro(
+  targetArg = '.',
+  { days = DEFAULT_DAYS, home = homedir(), includeExternal = true, includeScanners = true } = {}
+) {
+  const resolved = path.resolve(targetArg);
+  let mainRoot = resolved;
+  let commonDir = path.join(resolved, '.git');
+  try {
+    commonDir = execFileSync(
+      'git',
+      ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+      { cwd: resolved, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }
+    ).trim();
+    mainRoot = path.dirname(commonDir);
+  } catch {
+    // Non-git directory; fall back to resolved path.
+  }
+
+  const sinceMs = Date.now() - days * 86_400_000;
+  return {
+    collectedAt: new Date().toISOString(),
+    days,
+    git: collectGitYield(resolved, days),
+    launchAgents: includeExternal ? collectLaunchAgents(mainRoot, home) : [],
+    mainRoot,
+    ownerPrompts: collectOwnerPrompts(mainRoot, { home, sinceMs }),
+    queue: includeExternal ? collectQueueAndThreads(mainRoot, commonDir, home) : {},
+    scanners: includeScanners ? collectSiblingScanners(resolved) : {},
+    stepTimings: collectCheckTimings(commonDir, sinceMs),
+    target: resolved,
+  };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2);
+  let target = '.';
+  let days = DEFAULT_DAYS;
+  let includeScanners = !args.includes('--no-scanners');
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--days' && args[i + 1]) {
+      days = Math.max(1, Number(args[i + 1]) || DEFAULT_DAYS);
+      i += 1;
+    } else if (!args[i].startsWith('-')) {
+      target = args[i];
+    }
+  }
+  console.log(JSON.stringify(collectRetro(target, { days, includeScanners }), null, 2));
+}

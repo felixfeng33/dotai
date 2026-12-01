@@ -9,7 +9,7 @@ const forbiddenIndex = process.argv.indexOf('--forbid');
 const forbidden = forbiddenIndex < 0 ? null : new RegExp(process.argv[forbiddenIndex + 1], 'i');
 const upstream = JSON.parse(readFileSync(join(root, 'upstream-skills.json'), 'utf8'));
 const groups = {
-  'Review': ['skill-audit', 'check-audit'],
+  'Review': ['skill-audit', 'check-audit', 'retro'],
   'Communication': ['clip', 'video-transcripts'],
   'Workflow': ['passwords', 'redo', 'start'],
   'Maintenance': ['cleanup', 'migrate-t3', 'sync-pstack'],
@@ -18,6 +18,7 @@ const groups = {
 const explicitDependencies = {};
 const requirements = {
   'check-audit': ['Node.js 22+'],
+  retro: ['Node.js 22+ and Git; optional sibling skill-audit/check-audit scanners, T3 CLI, and launchctl'],
   passwords: ['macOS login Keychain, 1Password CLI and an account with service-account access; authorized browser or native-app controls that can consume credentials without exposing them'],
   clip: ['Bun, ffmpeg and ffprobe; Chromium for playwright-core, which the skill installs on first use'],
   cleanup: ['Node.js 22+, Git and lsof; a session tool that lists sessions with their folders, or a one-day wait before a worktree counts as unused'],

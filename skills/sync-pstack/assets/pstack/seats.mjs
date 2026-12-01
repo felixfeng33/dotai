@@ -5,12 +5,12 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AGY_REFUSAL, ask } from './cross.mjs';
+import { ask } from './cross.mjs';
 
-const RUN_RE = /^(claude|codex|gemini-api):([^@\s|]+)(?:@(\w+))?$/u;
+const RUN_RE = /^(agy|claude|codex|gemini-api):([^@\s|]+)(?:@(\w+))?$/u;
 const SEAT_NAME_RE = /^[\w-]+$/u;
-const CLAUDE_SEAT_NOTE = 'You run in plan mode and cannot leave it. Read-only commands work, and expect every write to be refused, a scratch copy included. Prove what a read-only command can prove, and name each probe that needs a write, with its commands, so the lead can run it.';
-const usage = 'Usage: node .agents/pstack/seats.mjs --dir <answer dir> (--prompt-file <path> | --prompt <prompt>) [--timeout <seconds>] [--read-dir <dir>]... [--offline] [--effort-root <dir>] <name>=<claude|codex|gemini-api>:<model>[@<effort>][|<fallback runtime>:<model>[@<effort>]]...';
+const PLAN_SEAT_NOTE = 'You run in plan mode and cannot leave it. Read-only commands work, and expect every write to be refused, a scratch copy included. Prove what a read-only command can prove, and name each probe that needs a write, with its commands, so the lead can run it.';
+const usage = 'Usage: node .agents/pstack/seats.mjs --dir <answer dir> (--prompt-file <path> | --prompt <prompt>) [--timeout <seconds>] [--read-dir <dir>]... [--offline] [--effort-root <dir>] <name>=<agy|claude|codex|gemini-api>:<model>[@<effort>][|<fallback runtime>:<model>[@<effort>]]...';
 
 function parseSeat(arg) {
   const eq = arg.indexOf('=');
@@ -72,10 +72,6 @@ export async function main(argv) {
       readDirs.push(resolve(value));
     }
     else {
-      if (/(?:=|\|)agy:/u.test(arg)) {
-        console.error(`${AGY_REFUSAL}\n${usage}`);
-        return 2;
-      }
       const parsed = parseSeat(arg);
       if (!parsed || seats.some((seat) => seat.name === parsed.name)) {
         console.error(`${parsed ? 'seat name given twice' : 'bad seat'}: ${arg}\n${usage}`);
@@ -93,7 +89,7 @@ export async function main(argv) {
   const answers = await Promise.all(
     seats.map(async (seat) => {
       const run = ({ runtime, model, effort }) =>
-        ask(runtime, runtime === 'claude' ? `${CLAUDE_SEAT_NOTE}\n\n${prompt}` : prompt, { timeout, model, effort, effortRoot, reach: runtime === 'codex' && !offline, offline, readDirs: runtime === 'claude' ? seatDirs : [] })
+        ask(runtime, runtime === 'claude' || runtime === 'agy' ? `${PLAN_SEAT_NOTE}\n\n${prompt}` : prompt, { timeout, model, effort, effortRoot, reach: runtime === 'codex' && !offline, offline, readDirs: runtime === 'claude' || runtime === 'agy' ? seatDirs : [] })
           .catch((error) => ({ ok: false, text: error.message }))
           .then((answer) => ({ ...answer, runtime }));
       const tried = [];

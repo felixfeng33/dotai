@@ -67,29 +67,32 @@ test('cross routes between Claude and Codex, enforces read-only/maxEffort/--bypa
   }
 });
 
-test('cross and seats refuse agy delegation under consumer TOS and handle Claude/Codex refusals and fallbacks', () => {
+test('cross and seats support unmodified headless agy and handle Claude/Codex refusals and fallbacks', () => {
   const { dir, home } = sandbox();
   const bin = join(dir, 'bin');
   mkdirSync(bin);
   writeFileSync(join(bin, 'claude'), '#!/bin/sh\necho "claude: $*"\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'agy'), '#!/bin/sh\n[ -n "$FAIL_AGY" ] && { echo "Individual quota reached" >&2; exit 1; }\necho "agy: $*"\n', { mode: 0o755 });
   const env = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, CLAUDECODE: '1', GH_TOKEN: 'secret' };
 
-  // cross.mjs and seats.mjs refuse agy targets with exit 2.
-  const agyCross = spawnSync(process.execPath, [join(HELPERS, 'cross.mjs'), '--to', 'agy', '--effort', 'xhigh', 'review it'], { cwd: dir, encoding: 'utf8', env });
-  assert.equal(agyCross.status, 2);
-  assert.match(agyCross.stderr, /Antigravity consumer TOS/u);
+  // cross.mjs and seats.mjs run unmodified headless agy with plan mode, effort, and --add-dir.
+  const agyCross = spawnSync(process.execPath, [join(HELPERS, 'cross.mjs'), '--to', 'agy', '--effort', 'high', 'review it'], { cwd: dir, encoding: 'utf8', env });
+  assert.equal(agyCross.status, 0, agyCross.stderr);
+  assert.equal(agyCross.stdout.trim(), 'agy: --mode plan --model gemini-4-neon --effort high --print=review it');
+  assert.match(agyCross.stderr, /^seat: gemini-4-neon @high$/mu);
 
   mkdirSync(join(dir, 'transcripts'));
   const answers = join(dir, 'answers');
   const seats = (folder, extra, ...roster) =>
     spawnSync(process.execPath, [join(HELPERS, 'seats.mjs'), '--dir', folder, '--prompt', 'Break this diff.', ...extra, ...roster], { cwd: dir, encoding: 'utf8', env: { ...env, CODEX_HOME: '' } });
 
-  const agySeat = seats(answers, [], 'neon=agy:gemini-4-neon@high', 'opus=claude:opus');
-  assert.equal(agySeat.status, 2);
-  assert.match(agySeat.stderr, /Antigravity consumer TOS/u);
-  const agyFallback = seats(answers, [], 'sol=codex:gpt-6.2-sol@xhigh|agy:gemini-4-neon@high');
-  assert.equal(agyFallback.status, 2);
-  assert.match(agyFallback.stderr, /Antigravity consumer TOS/u);
+  const agySeat = seats(answers, ['--read-dir', join(dir, 'transcripts')], 'neon=agy:gemini-4-neon@high', 'opus=claude:opus');
+  assert.equal(agySeat.status, 0, agySeat.stderr);
+  assert.match(readFileSync(join(answers, 'neon.md'), 'utf8'), /--mode plan --model gemini-4-neon --effort high[\s\S]*--add-dir .*transcripts[\s\S]*--print=You run in plan mode[\s\S]*Break this diff\./u);
+
+  const agyLimitFb = spawnSync(process.execPath, [join(HELPERS, 'seats.mjs'), '--dir', join(dir, 'agy-fb'), '--prompt', 'Break this diff.', 'neon=agy:gemini-4-neon@high|claude:opus@high'], { cwd: dir, encoding: 'utf8', env: { ...env, FAIL_AGY: '1' } });
+  assert.equal(agyLimitFb.status, 0, agyLimitFb.stderr);
+  assert.match(agyLimitFb.stdout, /^neon: ok, on its fallback opus after gemini-4-neon failed/mu);
 
   // Offline seats.mjs passes --add-dir and plan-mode brief to Claude.
   const off = seats(answers, ['--offline', '--read-dir', join(dir, 'transcripts')], 'opus=claude:opus');

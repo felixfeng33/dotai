@@ -1,6 +1,6 @@
 ---
 name: video-transcripts
-description: "Extract one-frame-per-second stills, contact sheets, and speech audio from a local or linked video, transcribe them with the active agent or subagent (never shelling out to agy -p), and verify the transcript against the frames."
+description: "Extract one-frame-per-second stills, contact sheets, and speech audio from a local or linked video, transcribe them with the active agent or subagent (or unmodified headless agy from CLI runtimes), and verify the transcript against the frames."
 ---
 
 # Video Transcripts
@@ -43,7 +43,7 @@ For auth-gated Linear uploads, the helper automatically retries with cookies fro
 
 The helper cuts the video into one frame per second and prints `Frames: <dir>` and `Brief: <dir>/frames-brief.md` on stderr and stdout. `<dir>/frames/tSSSS.png` is the frame at second SSSS, so `[01:12]` is `t0072.png`, and each `<dir>/sheet-SSSS-SSSS.png` shows the nine seconds its name spans in one image. Pass `--frames <dir>` to choose the directory. To cut the frames with no brief, run `bash <skill>/scripts/video_frames.sh <video> --output <dir>`.
 
-Never shell out to `agy -p` to transcribe (prohibited by Antigravity consumer TOS for third-party orchestration and unnecessary inside Antigravity). Instead, transcribe from `<dir>/frames-brief.md` using the [Transcribe from frames](#transcribe-from-frames) step below.
+Inside Antigravity or T3 Code, transcribe directly from `<dir>/frames-brief.md` using the [Transcribe from frames](#transcribe-from-frames) step below instead of shelling out. Outside Antigravity (Claude Code or Codex CLI), unmodified headless `agy --mode plan --model gemini-4-neon --print=...` is also permitted when you want Gemini vision directly.
 
 The transcript is a draft until Workflow step 3 checks it against the frames.
 

@@ -23,9 +23,9 @@ function managedCodexConfig() {
   return ['/etc/codex', '/Library/Managed Preferences/com.openai.codex.plist', `/Library/Managed Preferences/${user}/com.openai.codex.plist`].find((p) => existsSync(p));
 }
 
-export const MODELS = { claude: 'opus', codex: 'gpt-6.2-sol', 'gemini-api': 'gemini-4-neon' };
-export const AGY_REFUSAL = 'cross.mjs refuses --to agy: delegating from Claude Code or Codex to Antigravity violates Antigravity consumer TOS. Run Neon/Hydrogen only from an interactive Antigravity lead in T3 Code (invoke_subagent / delegate_task), or use a Gemini API key.';
+export const MODELS = { agy: 'gemini-4-neon', claude: 'opus', codex: 'gpt-6.2-sol', 'gemini-api': 'gemini-4-neon' };
 const CLAUDE_LIMIT = /hit your [a-z -]{0,20}limit|usage limit|rate[- ]?limit|quota reached|overloaded/iu;
+const AGY_LIMIT = /quota reached|usage limit|rate[- ]?limit|resource_exhausted|overloaded/iu;
 const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models';
 const GEMINI_TOOLS = [{ functionDeclarations: [
   { name: 'read_file', description: 'Read a file inside cwd.', parameters: { type: 'OBJECT', properties: { path: { type: 'STRING' }, start_line: { type: 'INTEGER' }, end_line: { type: 'INTEGER' } }, required: ['path'] } },
@@ -226,7 +226,6 @@ const scratchBrief = (project, browser, prompt) =>
 // A child that ignores SIGTERM, or leaves a descendant holding its pipes, is
 // killed and abandoned at the deadline.
 export async function ask(runtime, prompt, { cwd = process.cwd(), effortRoot = cwd, timeout, idle = IDLE_SECONDS, model = MODELS[runtime], effort, hooks = false, userConfig = false, readDirs = [], bypass = false, reach = false, offline = false } = {}) {
-  if (runtime === 'agy') return { runtime, ok: false, text: AGY_REFUSAL };
   const max = maxEffort(effortRoot);
   effort = capEffort(effort ?? max, max);
   if (runtime === 'gemini-api') return askGeminiApi(prompt, { cwd, effortRoot, timeout, model, effort, offline });
@@ -243,24 +242,26 @@ export async function ask(runtime, prompt, { cwd = process.cwd(), effortRoot = c
   const answerFile = join(answerDir, 'answer.txt');
   const sessionId = randomUUID();
   const [command, args] =
-    runtime === 'claude'
-      ? ['claude', ['-p', '--session-id', sessionId, '--model', model, ...(effort ? ['--effort', effort] : []), ...(hooks ? [] : ['--settings', '{"disableAllHooks":true}']), ...readDirs.flatMap((dir) => ['--add-dir', dir]), ...(offline ? ['--disallowed-tools', 'WebFetch,WebSearch', '--strict-mcp-config'] : []), '--permission-mode', 'plan', '--', prompt]]
-      : [
-          'codex',
-          [
-            'exec',
-            ...launchArgs,
-            '-m',
-            model,
-            ...(effort ? ['-c', `model_reasoning_effort=${effort}`] : []),
-            ...(hooks || bypass ? [] : ['--disable', 'hooks']),
-            ...(bypass ? ['--dangerously-bypass-approvals-and-sandbox'] : reach ? ['--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=true'] : ['--sandbox', 'read-only']),
-            '-o',
-            answerFile,
-            '--',
-            prompt,
-          ],
-        ];
+    runtime === 'agy'
+      ? ['agy', ['--mode', 'plan', '--model', model, ...(effort ? ['--effort', effort] : []), ...readDirs.flatMap((dir) => ['--add-dir', dir]), ...(offline ? ['--sandbox'] : []), `--print=${prompt}`]]
+      : runtime === 'claude'
+        ? ['claude', ['-p', '--session-id', sessionId, '--model', model, ...(effort ? ['--effort', effort] : []), ...(hooks ? [] : ['--settings', '{"disableAllHooks":true}']), ...readDirs.flatMap((dir) => ['--add-dir', dir]), ...(offline ? ['--disallowed-tools', 'WebFetch,WebSearch', '--strict-mcp-config'] : []), '--permission-mode', 'plan', '--', prompt]]
+        : [
+            'codex',
+            [
+              'exec',
+              ...launchArgs,
+              '-m',
+              model,
+              ...(effort ? ['-c', `model_reasoning_effort=${effort}`] : []),
+              ...(hooks || bypass ? [] : ['--disable', 'hooks']),
+              ...(bypass ? ['--dangerously-bypass-approvals-and-sandbox'] : reach ? ['--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=true'] : ['--sandbox', 'read-only']),
+              '-o',
+              answerFile,
+              '--',
+              prompt,
+            ],
+          ];
   // A Codex Desktop parent exports its permission profile, which outranks --sandbox in a run that loads the user's config.
   const { CLAUDECODE: _, CODEX_PERMISSION_PROFILE: __, PSTACK_READ_ONLY: ___, ...env } = process.env;
   if (!bypass) env.PSTACK_READ_ONLY = '1';
@@ -350,7 +351,8 @@ export async function ask(runtime, prompt, { cwd = process.cwd(), effortRoot = c
         const ran = runtime === 'claude' ? claudeSessionRun(sessionId) : null;
         const seat = `${ran?.model ?? model} @${ran?.effort ?? effort ?? 'default'}`;
         const claudeLimited = runtime === 'claude' && !ok && CLAUDE_LIMIT.test(detail);
-        done(ok ? { runtime, ok: true, text, seat } : { runtime, ok: false, text: failure, seat, ...(codex?.kind === 'cyber_policy' && { refused: 'security' }), ...((codex?.kind === 'usage_limit_exceeded' || claudeLimited) && { limited: true }) });
+        const agyLimited = runtime === 'agy' && !ok && AGY_LIMIT.test(detail);
+        done(ok ? { runtime, ok: true, text, seat } : { runtime, ok: false, text: failure, seat, ...(codex?.kind === 'cyber_policy' && { refused: 'security' }), ...((codex?.kind === 'usage_limit_exceeded' || claudeLimited || agyLimited) && { limited: true }) });
       } catch (error) {
         done({ runtime, ok: false, text: error.message });
       }
@@ -386,14 +388,10 @@ async function main(argv) {
   const sources = [...positional, values.prompt, promptFile].filter((source) => source !== undefined);
   let prompt = sources[0] ?? '';
   const timeout = values.timeout === undefined ? undefined : Number(values.timeout);
-  const usage = 'Usage: node .agents/pstack/cross.mjs [--to codex|claude|gemini-api] [--model <model>] [--effort <level>] [--timeout <seconds>] [--reach | --bypass] (--prompt-file <path> | --prompt <prompt> | <prompt>)';
+  const usage = 'Usage: node .agents/pstack/cross.mjs [--to codex|claude|agy|gemini-api] [--model <model>] [--effort <level>] [--timeout <seconds>] [--reach | --bypass] (--prompt-file <path> | --prompt <prompt> | <prompt>)';
   if (help) {
     console.info(usage);
     return 0;
-  }
-  if (to === 'agy') {
-    console.error(`${AGY_REFUSAL}\n${usage}`);
-    return 2;
   }
   if (refusal) {
     console.error(`${refusal}\n${usage}`);

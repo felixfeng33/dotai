@@ -187,3 +187,29 @@ test('check flags and apply removes orphaned files under .agents/pstack/rules', 
   assert.equal(existsSync(orphan), false);
   assert.equal(cli('check', root).status, 0);
 });
+
+test('modelsOverrides renders project seat overrides into .claude/pstack-models.md and validates shape', () => {
+  const { dir, cli } = sandbox();
+  const root = project(dir, 'plate-like', {
+    config: {
+      ...CONFIG,
+      modelsOverrides: {
+        'arena runners': 'fable @high or opus @high, codex:gpt-6.2-sol @xhigh, agy:gemini-4-neon @high',
+        'interrogate reviewers': 'fable @high or opus @high, codex:gpt-6.2-sol @xhigh, agy:gemini-4-neon @high',
+      },
+    },
+    agents: '# App\n',
+  });
+  const applied = cli('apply', root);
+  assert.equal(applied.status, 0, `${applied.stdout}${applied.stderr}`);
+  const sheet = read(root, '.claude/pstack-models.md');
+  assert.match(sheet, /^arena runners: fable @high or opus @high, codex:gpt-6\.2-sol @xhigh, agy:gemini-4-neon @high$/mu);
+  assert.match(sheet, /^interrogate reviewers: fable @high or opus @high, codex:gpt-6\.2-sol @xhigh, agy:gemini-4-neon @high$/mu);
+  assert.match(sheet, /Never dispatch sonnet, haiku, pro, flash or flash_lite\./u);
+  assert.equal(cli('check', root).status, 0);
+
+  const bad = project(dir, 'bad-models', { config: { ...CONFIG, modelsOverrides: ['fable'] }, agents: '# App\n' });
+  const refused = cli('apply', bad);
+  assert.notEqual(refused.status, 0);
+  assert.match(`${refused.stdout}${refused.stderr}`, /modelsOverrides must map role names/);
+});

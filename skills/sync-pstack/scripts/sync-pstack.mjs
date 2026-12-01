@@ -563,6 +563,52 @@ function validate(config) {
   ) {
     throw new Error('generated must list entries of { "paths": [<globs>], "command": "<command>" }, each with at least one glob');
   }
+  const modelsOverrides = config.modelsOverrides;
+  if (
+    modelsOverrides !== undefined &&
+    (typeof modelsOverrides !== 'object' ||
+      modelsOverrides === null ||
+      Array.isArray(modelsOverrides) ||
+      Object.entries(modelsOverrides).some(
+        ([role, value]) =>
+          !/^[a-z][a-z ,-]*$/u.test(role) || typeof value !== 'string' || !value.trim() || /[\r\n]/u.test(value),
+      ))
+  ) {
+    throw new Error('modelsOverrides must map role names to single-line model strings');
+  }
+}
+
+export function renderModelsSheet(text, config) {
+  const overrides = config?.modelsOverrides;
+  if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides) || Object.keys(overrides).length === 0) {
+    return text;
+  }
+  const entries = Object.entries(overrides).map(([role, value]) => [role, value.trim()]);
+  const byRole = new Map(entries);
+  const overriddenTokens = new Set(
+    entries.flatMap(([, value]) => value.toLowerCase().match(/\b[a-z][a-z0-9._-]*\b/gu) ?? []),
+  );
+  const lines = text.trimEnd().split('\n');
+  const seen = new Set();
+  const rendered = lines.map((line) => {
+    const roleMatch = line.match(/^([a-z][a-z ,-]*):\s*(.*)$/u);
+    if (roleMatch && byRole.has(roleMatch[1])) {
+      seen.add(roleMatch[1]);
+      return `${roleMatch[1]}: ${byRole.get(roleMatch[1])}`;
+    }
+    if (line.includes('Never dispatch ')) {
+      return line.replace(/Never dispatch ([^.]+)\./u, (full, list) => {
+        const parts = list.split(/,\s*|\s+or\s+/u).map((part) => part.trim()).filter(Boolean);
+        const kept = parts.filter((part) => !overriddenTokens.has(part.toLowerCase()));
+        if (kept.length === parts.length || kept.length === 0) return full;
+        const joined = kept.length > 1 ? `${kept.slice(0, -1).join(', ')} or ${kept.at(-1)}` : kept[0];
+        return `Never dispatch ${joined}.`;
+      });
+    }
+    return line;
+  });
+  const added = entries.filter(([role]) => !seen.has(role)).map(([role, value]) => `${role}: ${value}`);
+  return `${[...rendered, ...added].join('\n')}\n`;
 }
 
 export function locateBlock(text) {
@@ -750,18 +796,19 @@ export function apply(root, { tag, force = false, write = true, dispositions } =
   const skipped = new Set(config.skip ?? []);
   const offGate = (gates) => gates.find((gate) => (isCondition(gate) ? !holds(gate, config) : skipped.has(gate)));
   const files = [
-    ...Object.entries(HELPER_FILES).map(([name, gates]) => [`pstack/${name}`, gates, false, `${HELPER_DIR}/${name}`]),
-    ...Object.entries(RULE_FILES).map(([name, { gates }]) => [`pstack/rules/${name}`, gates, true, `${HELPER_DIR}/rules/${name}`]),
-    ['pstack-models.md', [], false, PROJECT_SHEET],
+    ...Object.entries(HELPER_FILES).map(([name, gates]) => [`pstack/${name}`, gates, 'helper', `${HELPER_DIR}/${name}`]),
+    ...Object.entries(RULE_FILES).map(([name, { gates }]) => [`pstack/rules/${name}`, gates, 'rule', `${HELPER_DIR}/rules/${name}`]),
+    ['pstack-models.md', [], 'models', PROJECT_SHEET],
   ];
-  for (const [name, gates, rule, path] of files) {
+  for (const [name, gates, kind, path] of files) {
     const present = existsSync(join(root, path)) ? readFileSync(join(root, path), 'utf8') : null;
-    const build = (text, settings) => (rule ? `${render(text, settings)}\n` : text);
+    const build = (text, settings) =>
+      kind === 'rule' ? `${render(text, settings)}\n` : kind === 'models' ? renderModelsSheet(text, settings) : text;
     const off = offGate(gates);
-    const prev = () => (!rule || sameConfig ? lastVersion(stored, `assets/${name}`, (text) => build(text, withDerived(root, stored))) : null);
+    const prev = () => (kind === 'helper' || sameConfig ? lastVersion(stored, `assets/${name}`, (text) => build(text, withDerived(root, stored))) : null);
     if (off === undefined) {
       const source = build(readFileSync(join(SKILL, 'assets', name), 'utf8'), config);
-      for (const [, imported] of rule ? [] : source.matchAll(/^\s*import\b[^'"]*['"]\.\/([^'"]+)['"]/gmu)) {
+      for (const [, imported] of kind === 'helper' ? source.matchAll(/^\s*import\b[^'"]*['"]\.\/([^'"]+)['"]/gmu) : []) {
         if (!HELPER_FILES[imported] || offGate(HELPER_FILES[imported]) !== undefined) {
           refusals.push({ path, forceable: false, reason: `it imports ./${imported}, which HELPER_FILES does not install here, so the installed helper would fail to load` });
         }

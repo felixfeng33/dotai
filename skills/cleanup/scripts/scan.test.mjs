@@ -674,25 +674,47 @@ test('transcripts (Claude scratch/project, Codex plain/zstd/corrupt) keep active
   }
 });
 
-test('scan keeps ~/.t3/worktrees worktrees as managed by T3 Cleanup', () => {
+test('scan checks T3 thread state for ~/.t3/worktrees: keeps live/pinned/unsettled/unreadable, marks settled/archived/orphaned safe', () => {
   const f = fixture();
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'cleanup-home-')));
-  const t3Branch = join(home, '.t3', 'worktrees', 'repo', 't3-branch');
-  const t3Detached = join(home, '.t3', 'worktrees', 'repo', 't3-detached');
-  mkdirSync(dirname(t3Branch), { recursive: true });
-  git(f.main, 'worktree', 'add', '-q', '-b', 't3/feat', t3Branch);
-  git(f.main, 'worktree', 'add', '-q', '--detach', t3Detached);
-  for (const p of [t3Branch, t3Detached]) quietGit(p, 3);
+  const t3Unsettled = join(home, '.t3', 'worktrees', 'repo', 't3-unsettled');
+  const t3Settled = join(home, '.t3', 'worktrees', 'repo', 't3-settled');
+  const t3Orphan = join(home, '.t3', 'worktrees', 'repo', 't3-orphan');
+  const t3Archived = join(home, '.t3', 'worktrees', 'repo', 't3-archived');
+  mkdirSync(dirname(t3Unsettled), { recursive: true });
+  git(f.main, 'worktree', 'add', '-q', '-b', 't3/unsettled', t3Unsettled);
+  git(f.main, 'worktree', 'add', '-q', '-b', 't3/settled', t3Settled);
+  git(f.main, 'worktree', 'add', '-q', '--detach', t3Orphan);
+  git(f.main, 'worktree', 'add', '-q', '--detach', t3Archived);
+  for (const p of [t3Unsettled, t3Settled, t3Orphan]) quietGit(p, 3);
   const elsewhere = realpathSync(mkdtempSync(join(f.root, 'tmp-')));
+
+  // When T3 thread list is readable: unsettled stays keep; settled (>24h), orphan (>24h), and archived (immediately) are safe.
+  const threads = [
+    { archived: false, pinned: false, settled: false, status: 'completed', threadId: 't-1', title: '🟠 Wait owner', worktreePath: t3Unsettled },
+    { archived: false, pinned: false, settled: true, status: 'completed', threadId: 't-2', title: 'Done work', worktreePath: t3Settled },
+    { archived: true, pinned: false, settled: true, status: 'completed', threadId: 't-3', title: 'Old archived', worktreePath: t3Archived },
+  ];
   const run = spawnSync(process.execPath, [SCAN, '--repo', f.main, '--no-sizes', '--json'], {
     encoding: 'utf8',
-    env: { ...process.env, HOME: home, TMPDIR: elsewhere },
+    env: { ...process.env, CLEANUP_T3_THREADS_JSON: JSON.stringify(threads), HOME: home, TMPDIR: elsewhere },
   });
   assert.equal(run.status, 0, run.stderr);
   const { items } = JSON.parse(run.stdout);
-  for (const p of [t3Branch, t3Detached]) {
-    const item = items.find((each) => each.path === p);
-    assert.deepEqual([item?.verdict, item?.reason], ['keep', 'managed by T3 Cleanup']);
+  assert.equal(items.find((each) => each.path === t3Unsettled)?.verdict, 'keep');
+  assert.match(items.find((each) => each.path === t3Unsettled)?.reason ?? '', /unsettled/);
+  assert.equal(items.find((each) => each.path === t3Settled)?.verdict, 'safe');
+  assert.equal(items.find((each) => each.path === t3Orphan)?.verdict, 'safe');
+  assert.equal(items.find((each) => each.path === t3Archived)?.verdict, 'safe');
+
+  // Fail-closed when T3 thread list is unreadable.
+  const unreadable = spawnSync(process.execPath, [SCAN, '--repo', f.main, '--no-sizes', '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, CLEANUP_T3_THREADS_JSON: 'not-json', HOME: home, TMPDIR: elsewhere },
+  });
+  assert.equal(unreadable.status, 0, unreadable.stderr);
+  for (const p of [t3Unsettled, t3Settled, t3Orphan, t3Archived]) {
+    assert.equal(JSON.parse(unreadable.stdout).items.find((each) => each.path === p)?.verdict, 'keep');
   }
-  assert.equal(landedOf(t3Branch), 'safe');
+  assert.equal(landedOf(t3Settled), 'safe');
 });

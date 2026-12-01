@@ -15,7 +15,9 @@
 // a worktree, and the worktree of an archived session does not wait the day.
 // A Codex rollout under $CODEX_HOME/sessions/ written in the last day keeps the
 // worktree its chat works in, and one the scan cannot read keeps them all.
-// Worktrees under ~/.t3/worktrees/ stay kept as managed by T3 Cleanup.
+// Worktrees under ~/.t3/worktrees/ stay kept while their T3 thread is running,
+// pinned, unsettled, or unreadable; settled, archived, or orphaned ones follow
+// the normal quiet-time and backup-bundle rules.
 // A write to the worktree is one git records or one to a file it has not
 // committed, other than an ignored file an install or build recreates or, in a
 // pstack project, one outside <plans>/artifacts/. Holding uncommitted changes
@@ -80,7 +82,7 @@
 // whose processes lsof cannot list, one whose save fails, one a process starts
 // in or something writes during the save and one git refuses to remove, and
 // exits 1 when it keeps any.
-import { execFileSync, execSync, spawn } from 'node:child_process';
+import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -191,7 +193,7 @@ function held(files) {
 function usageVerdict(facts) {
   if (facts.locked !== null) return ['keep', `locked: ${facts.locked || 'no reason given'}`];
   if (facts.missing) return ['safe', "its folder is gone, so only git's record of it goes"];
-  if (facts.t3Managed) return ['keep', 'managed by T3 Cleanup'];
+  if (facts.t3Keep) return ['keep', facts.t3Keep];
   if (facts.invoking) return ['keep', 'this scan runs in it'];
   if (facts.processes === null) return ['keep', 'lsof could not list the processes working in it'];
   if (facts.processes > 0) return ['keep', `${facts.processes} running processes work in it`];
@@ -508,11 +510,58 @@ function codexCwds(now) {
 }
 
 // Agents also add worktrees beside the checkout: Codex on a codex/ branch or a
-// detached HEAD for a proof, Claude on a claude/ branch.
-const agentRoots = (main) =>
-  [join(main, '.claude', 'worktrees'), join(main, 'docs', 'plans', 'artifacts'), tmpdir(), '/tmp', '/private/tmp'].map(real);
-
+// detached HEAD for a proof, Claude on a claude/ branch, T3 under ~/.t3/worktrees.
 const t3WorktreesRoot = () => real(join(homedir(), '.t3', 'worktrees'));
+
+const agentRoots = (main) =>
+  [join(main, '.claude', 'worktrees'), join(main, 'docs', 'plans', 'artifacts'), t3WorktreesRoot(), tmpdir(), '/tmp', '/private/tmp'].map(real);
+
+const T3_ACTIVE_STATUSES = new Set(['preparing', 'queued', 'running', 'starting', 'waiting']);
+
+function loadT3Threads(main) {
+  if (process.env.CLEANUP_T3_THREADS_JSON !== undefined) {
+    try {
+      const parsed = JSON.parse(process.env.CLEANUP_T3_THREADS_JSON);
+      return { ok: true, threads: Array.isArray(parsed) ? parsed : (parsed?.threads ?? []) };
+    } catch {
+      return { ok: false, reason: 'CLEANUP_T3_THREADS_JSON is not valid JSON' };
+    }
+  }
+  const localBin = join(homedir(), '.local', 'bin', 't3');
+  const bin = existsSync(localBin) ? localBin : 't3';
+  const res = spawnSync(bin, ['thread', 'list', '--project', main, '--json'], {
+    encoding: 'utf8',
+    maxBuffer: 32 << 20,
+    timeout: 15_000,
+  });
+  if (res.status !== 0 || res.error) {
+    return { ok: false, reason: 'could not read T3 thread list for ~/.t3/worktrees' };
+  }
+  try {
+    const parsed = JSON.parse(res.stdout);
+    return { ok: true, threads: Array.isArray(parsed) ? parsed : (parsed?.threads ?? []) };
+  } catch {
+    return { ok: false, reason: 'T3 thread list returned invalid JSON' };
+  }
+}
+
+function t3StateFor(path, t3Threads) {
+  if (!t3Threads) return { archived: false, keep: null };
+  if (!t3Threads.ok) return { archived: false, keep: t3Threads.reason };
+  const matches = t3Threads.threads.filter((thread) => thread?.worktreePath && within(real(thread.worktreePath), path));
+  if (matches.length === 0) return { archived: false, keep: null };
+  for (const thread of matches) {
+    const title = thread.title ?? thread.threadId ?? 'untitled';
+    const live =
+      T3_ACTIVE_STATUSES.has(thread.status) ||
+      thread.blockedOnThreadWait === true ||
+      (Array.isArray(thread.pendingBackgroundTasks) && thread.pendingBackgroundTasks.length > 0);
+    if (live) return { archived: false, keep: `T3 thread "${title}" is ${thread.status ?? 'running'}` };
+    if (thread.pinned) return { archived: false, keep: `T3 thread "${title}" is pinned` };
+    if (!thread.settled && !thread.archived) return { archived: false, keep: `T3 thread "${title}" is unsettled` };
+  }
+  return { archived: matches.every((thread) => Boolean(thread.archived)), keep: null };
+}
 
 const nestedIn = (path, worktrees) => worktrees.find((other) => other.path !== path && within(other.path, path))?.path ?? null;
 
@@ -521,15 +570,18 @@ function usageFacts(main, entry, context) {
   const missing = !existsSync(path);
   const admin = missing ? null : adminDir(path);
   const changed = Math.max(transcriptMtime(path, context.projects), admin ? adminMtime(admin) : newestMtime([path]));
+  const inT3 = within(path, t3WorktreesRoot());
+  const t3 = inT3 ? t3StateFor(path, context.t3Threads) : { archived: false, keep: null };
+  const session = sessionFor(path, context.sessions) ?? (t3.archived ? { archived: true, state: null, title: 'archived T3 thread' } : null);
   return {
     locked: 'locked' in entry ? entry.locked : null,
     missing,
-    t3Managed: within(path, t3WorktreesRoot()),
+    t3Keep: t3.keep,
     unlinked: unlinked(entry),
     empty: unlinked(entry) && !holdsFiles(path),
     invoking: context.here.some((dir) => within(dir, path)),
     processes: context.cwds === null ? null : context.cwds.filter((cwd) => within(cwd, path)).length,
-    session: sessionFor(path, context.sessions),
+    session,
     codex: context.codex === null ? null : context.codex.filter((cwd) => within(cwd, path)).length,
     hoursQuiet: (context.now - changed) / HOUR,
     agentMade: agentRoots(main).some((root) => within(path, root)) || 'detached' in entry || /^refs\/heads\/(codex|claude)\//u.test(entry.branch ?? ''),
@@ -790,7 +842,11 @@ const configDir = () => process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claud
 
 function contextFor(repo, main, sessions, now) {
   const projects = join(configDir(), 'projects');
-  return { codex: codexCwds(now), cwds: processCwds(), here: [real(repo), real(process.cwd())], now, projects, sessions, worktrees: listWorktrees(main) };
+  const worktrees = listWorktrees(main);
+  const t3Root = t3WorktreesRoot();
+  const hasT3 = worktrees.some((entry) => within(entry.path, t3Root));
+  const t3Threads = hasT3 ? loadT3Threads(main) : null;
+  return { codex: codexCwds(now), cwds: processCwds(), here: [real(repo), real(process.cwd())], now, projects, sessions, t3Threads, worktrees };
 }
 
 export function scan({ repo, sessions = [], sizes = true, now = Date.now() }) {

@@ -9,6 +9,13 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import {
+  readRetroHistory,
+  recordRetroRun,
+  snapshotMetrics,
+  summarizeRetroHistory,
+} from './history.mjs';
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SKILLS_ROOT = path.resolve(HERE, '../..');
 const DEFAULT_DAYS = 7;
@@ -453,7 +460,7 @@ export function collectRetro(
   }
 
   const sinceMs = Date.now() - days * 86_400_000;
-  return {
+  const report = {
     collectedAt: new Date().toISOString(),
     days,
     git: collectGitYield(resolved, days),
@@ -465,20 +472,25 @@ export function collectRetro(
     stepTimings: collectCheckTimings(commonDir, sinceMs),
     target: resolved,
   };
+  const metrics = snapshotMetrics(report);
+  report.history = summarizeRetroHistory(metrics, readRetroHistory(commonDir));
+  return report;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   let target = '.';
   let days = DEFAULT_DAYS;
-  let includeScanners = !args.includes('--no-scanners');
+  let cutsJson = null;
   for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === '--days' && args[i + 1]) {
-      days = Math.max(1, Number(args[i + 1]) || DEFAULT_DAYS);
-      i += 1;
-    } else if (!args[i].startsWith('-')) {
-      target = args[i];
-    }
+    if (args[i] === '--days' && args[i + 1]) days = Math.max(1, Number(args[++i]) || DEFAULT_DAYS);
+    else if (args[i] === '--cuts' && args[i + 1]) cutsJson = args[++i];
+    else if (!args[i].startsWith('-')) target = args[i];
   }
-  console.log(JSON.stringify(collectRetro(target, { days, includeScanners }), null, 2));
+  const report = collectRetro(target, { days, includeScanners: !args.includes('--no-scanners') });
+  if (args.includes('--record')) {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: report.target, encoding: 'utf-8' }).trim();
+    report.recordedTo = recordRetroRun(commonDir, report, cutsJson);
+  }
+  console.log(JSON.stringify(report, null, 2));
 }

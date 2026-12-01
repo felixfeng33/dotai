@@ -35,10 +35,14 @@ Inspect the collector output and spot-check any flagged log, script, or transcri
 3. **What whole subsystem, script, check, or workflow step should be cut or halved?** Apply Redesign from First Principles, then KISS: test a 50%+ subtraction or single-owner collapse before settling for a patch.
 4. **What is slowing down delivery?** Flag slow landing steps, chronic flakes, bloated worktrees, or repeated setup/install stalls with measured timings.
 5. **What is silently rotting across repo boundaries?** Flag broken launchd plists, stale paths after renames, unlinked skills, or dead JSON/state contracts between tooling repos and live agents.
+6. **What changed since the last retro (`history`)?** Check `history.deltas` and `history.priorCuts`:
+   - If a previously `executed` cut regressed (metric worsened or the same complaint returned in `ownerPrompts`), promote it to **P0 premise failure** and propose a deeper structural cut instead of repeating the old patch.
+   - Suppress previously `dropped` cuts unless the underlying metric regressed sharply.
+   - Keep `deferred` cuts as a one-line footnote instead of spending one of the 5 fresh slots on them.
 
 ## Step 3: Output contract (anti-slop)
 
-Lead with a one-sentence blunt verdict on factory health (shipping cleanly vs. spinning or hitting a live trap), followed by **at most 5 ranked cuts** ordered by leverage (`P0` live traps -> `P1` loop redesigns and 50%+ cuts -> `P2` repeated-correction encodings and speed wins).
+Lead with a one-sentence blunt verdict on factory health (including key deltas since the last retro when `history.priorRuns > 0`), followed by **at most 5 ranked cuts** ordered by leverage (`P0` live traps and relapsed cuts -> `P1` loop redesigns and 50%+ cuts -> `P2` repeated-correction encodings and speed wins).
 
 Each cut gives only:
 - **What is broken or wasteful** with exact evidence (counts, timings, log line, or repeated owner prompt).
@@ -46,3 +50,11 @@ Each cut gives only:
 - **Execution route** (`fix now`, `run /pstack:correct`, `run /skill-audit` or `/check-audit`, `launch worktree thread`, or `defer`).
 
 Skip zero-finding lenses completely. End with one short pick (`go all`, `go 1,2`, or `drop`) and change nothing until the owner replies.
+
+## Step 4: Record outcomes for compounding
+
+After the owner picks cuts (and once any immediate cuts finish), record the run snapshot and cut statuses (`executed`, `deferred`, or `dropped`) to `<git-common-dir>/retro-history.jsonl` so the next `/retro` measures progress and never repeats rejected ideas:
+
+```sh
+node <skill>/scripts/collect.mjs <target> --days <n> --no-scanners --record --cuts '[{"id":"<slug>","title":"<short title>","status":"executed|deferred|dropped","commit":"<sha>","reason":"<why>"}]'
+```

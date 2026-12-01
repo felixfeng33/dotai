@@ -13,6 +13,7 @@ import {
   extractPromptsFromJsonl,
   summarizeGitLog,
 } from './collect.mjs';
+import { appendRetroHistory } from './history.mjs';
 
 test('cleanUserText and classifyPrompt strip wrappers and separate corrections, approvals, and automated prompts', () => {
   const wrapped = `<USER_REQUEST>
@@ -161,4 +162,27 @@ test('collectRetro runs end-to-end on a minimal repo with transcripts, timings, 
   assert.equal(report.ownerPrompts.counts.correction, 1);
   assert.equal(report.stepTimings.slowest[0].step, 'browser');
   assert.equal(report.stepTimings.mostFailing[0].step, 'browser');
+  assert.equal(report.history.priorRuns, 0);
+
+  // Recording a prior retro run populates deltas and priorCuts on the next run.
+  appendRetroHistory(path.join(repo, '.git'), {
+    at: '2026-11-30T10:00:00.000Z',
+    cuts: [
+      { commit: 'abc123', id: 'cut-1', status: 'executed', title: 'Cut 1' },
+      { id: 'cut-2', reason: 'not needed', status: 'dropped', title: 'Cut 2' },
+    ],
+    days: 3,
+    metrics: { commits: 5, corrections: 4, worktrees: 10 },
+  });
+  const second = collectRetro(repo, {
+    days: 3,
+    home: fakeHome,
+    includeExternal: false,
+    includeScanners: false,
+  });
+  assert.equal(second.history.priorRuns, 1);
+  assert.equal(second.history.deltas.corrections.delta, -3);
+  assert.equal(second.history.deltas.worktrees.delta, -9);
+  assert.equal(second.history.priorCuts.executed[0].id, 'cut-1');
+  assert.equal(second.history.priorCuts.dropped[0].id, 'cut-2');
 });

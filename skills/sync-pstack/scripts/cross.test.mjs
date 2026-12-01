@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, spawnSync } from 'node:child_process';
-import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -200,43 +199,11 @@ writeFileSync(args[args.indexOf('-o') + 1], 'No findings.');
   assert.deepEqual(readdirSync(temp), []);
 });
 
-test('cross and seats support toggleable gemini-api, 3-hop fallback chains, and fable-to-opus limit fallback', async (t) => {
+test('cross rejects retired gemini-api runtime and seats supports multi-hop fallback chains', async () => {
   const { dir, home } = sandbox();
   const bin = join(dir, 'bin');
   mkdirSync(bin);
-  mkdirSync(join(dir, '.agents'), { recursive: true });
-  writeFileSync(join(dir, 'sample.txt'), 'line one\nline two\n');
-
-  let mode = 'tool';
-  let calls = 0;
-  const server = createServer((req, res) => {
-    calls += 1;
-    let body = '';
-    req.on('data', (chunk) => { body += chunk; });
-    req.on('end', () => {
-      if (mode === '429') {
-        res.writeHead(429, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'RESOURCE_EXHAUSTED' } }));
-        return;
-      }
-      const parsed = JSON.parse(body);
-      const hasResp = parsed.contents.some((c) => c.parts?.some((p) => p.functionResponse));
-      res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
-      if (mode === 'tool' && !hasResp) {
-        res.end(JSON.stringify({ candidates: [{ content: { parts: [{ functionCall: { name: 'read_file', args: { path: 'sample.txt', start_line: 1, end_line: 2 } } }] } }] }));
-        return;
-      }
-      const readContent = hasResp ? parsed.contents.at(-1).parts[0].functionResponse.response.content : 'direct';
-      res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: `neon ok: ${readContent}` }] } }] }));
-    });
-  });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  t.after(() => {
-    server.closeAllConnections?.();
-    server.close();
-  });
-  const endpoint = `http://127.0.0.1:${server.address().port}/v1beta/models`;
-
+  writeFileSync(join(bin, 'agy'), '#!/bin/sh\necho "quota reached" >&2\nexit 1\n', { mode: 0o755 });
   writeFileSync(
     join(bin, 'claude'),
     '#!/bin/sh\nfor a in "$@"; do case "$a" in fable) echo "You\'ve hit your session limit"; exit 1 ;; esac; done\n[ -n "$FAIL_ALL_CLAUDE" ] && { echo "You\'ve hit your weekly limit"; exit 1; }\necho "claude ok: $*"\n',
@@ -247,7 +214,7 @@ test('cross and seats support toggleable gemini-api, 3-hop fallback chains, and 
     '#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac; done\necho "codex ok" > "$out"\n',
     { mode: 0o755 },
   );
-  const baseEnv = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, CLAUDECODE: '', GEMINI_API_ENDPOINT: endpoint, GEMINI_API_KEY: 'test-key' };
+  const baseEnv = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, CLAUDECODE: '' };
   const execFileAsync = promisify(execFile);
   const runAsync = async (script, args, env = baseEnv) => {
     try {
@@ -258,30 +225,26 @@ test('cross and seats support toggleable gemini-api, 3-hop fallback chains, and 
     }
   };
 
-  // 1. gemini-api tool loop succeeds via cross.mjs
-  const direct = await runAsync('cross.mjs', ['--to', 'gemini-api', '--effort', 'high', 'check sample.txt']);
-  assert.equal(direct.status, 0, direct.stderr);
-  assert.match(direct.stdout, /neon ok: 1: line one/u);
-  assert.equal(calls, 2);
+  // 1. gemini-api runtime is rejected by cross.mjs and seats.mjs
+  assert.equal((await runAsync('cross.mjs', ['--to', 'gemini-api', '--effort', 'high', 'check'])).status, 2);
+  assert.equal((await runAsync('seats.mjs', ['--dir', join(dir, 'bad'), '--prompt', 'review', 'g=gemini-api:gemini-4-neon@high'])).status, 2);
 
-  // 2. PSTACK_GEMINI_API=0 disables tier 1 -> 3-hop chain falls through fable (limit) -> opus (ok)
-  const envDisabled = await runAsync(
+  // 2. 3-hop chain falls through agy (quota) -> fable (limit) -> opus (ok)
+  const toOpus = await runAsync(
     'seats.mjs',
-    ['--dir', join(dir, 's1'), '--prompt', 'review', 'panel=gemini-api:gemini-4-neon@high|claude:fable@high|claude:opus@high|codex:gpt-6.2-sol@xhigh'],
-    { ...baseEnv, PSTACK_GEMINI_API: '0' },
+    ['--dir', join(dir, 's1'), '--prompt', 'review', 'panel=agy:gemini-4-neon@high|claude:fable@high|claude:opus@high|codex:gpt-6.2-sol@xhigh'],
   );
-  assert.equal(envDisabled.status, 0, envDisabled.stderr);
-  assert.match(envDisabled.stdout, /^panel: ok, on its fallback opus after gemini-4-neon failed/mu);
+  assert.equal(toOpus.status, 0, toOpus.stderr);
+  assert.match(toOpus.stdout, /^panel: ok, on its fallback opus after gemini-4-neon failed/mu);
 
-  // 3. .agents/pstack.local.json geminiApi: false disables tier 1 + all claude limited -> falls through to codex
-  writeFileSync(join(dir, '.agents/pstack.local.json'), JSON.stringify({ geminiApi: false }));
-  const cfgDisabled = await runAsync(
+  // 3. agy (quota) + all claude limited -> falls through to codex
+  const toCodex = await runAsync(
     'seats.mjs',
-    ['--dir', join(dir, 's2'), '--prompt', 'review', 'panel=gemini-api:gemini-4-neon@high|claude:opus@high|codex:gpt-6.2-sol@xhigh'],
+    ['--dir', join(dir, 's2'), '--prompt', 'review', 'panel=agy:gemini-4-neon@high|claude:opus@high|codex:gpt-6.2-sol@xhigh'],
     { ...baseEnv, FAIL_ALL_CLAUDE: '1' },
   );
-  assert.equal(cfgDisabled.status, 0, cfgDisabled.stderr);
-  assert.match(cfgDisabled.stdout, /^panel: ok, on its fallback gpt-6\.2-sol after gemini-4-neon failed/mu);
+  assert.equal(toCodex.status, 0, toCodex.stderr);
+  assert.match(toCodex.stdout, /^panel: ok, on its fallback gpt-6\.2-sol after gemini-4-neon failed/mu);
   assert.equal(readFileSync(join(dir, 's2/panel.md'), 'utf8').trim(), 'codex ok');
 
   // 4. fable -> opus fallback on limit

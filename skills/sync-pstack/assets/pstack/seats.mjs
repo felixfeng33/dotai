@@ -7,10 +7,10 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ask } from './cross.mjs';
 
-const RUN_RE = /^(agy|claude|codex|gemini-api):([^@\s|]+)(?:@(\w+))?$/u;
+const RUN_RE = /^(agy|claude|codex):([^@\s|]+)(?:@(\w+))?$/u;
 const SEAT_NAME_RE = /^[\w-]+$/u;
 const PLAN_SEAT_NOTE = 'You run in plan mode and cannot leave it. Read-only commands work, and expect every write to be refused, a scratch copy included. Prove what a read-only command can prove, and name each probe that needs a write, with its commands, so the lead can run it.';
-const usage = 'Usage: node .agents/pstack/seats.mjs --dir <answer dir> (--prompt-file <path> | --prompt <prompt>) [--timeout <seconds>] [--read-dir <dir>]... [--offline] [--effort-root <dir>] <name>=<agy|claude|codex|gemini-api>:<model>[@<effort>][|<fallback runtime>:<model>[@<effort>]]...';
+const usage = 'Usage: node .agents/pstack/seats.mjs --dir <answer dir> (--prompt-file <path> | --prompt <prompt>) [--timeout <seconds>] [--read-dir <dir>]... [--offline] [--effort-root <dir>] <name>=<agy|claude|codex>:<model>[@<effort>][|<fallback runtime>:<model>[@<effort>]]...';
 
 function parseSeat(arg) {
   const eq = arg.indexOf('=');

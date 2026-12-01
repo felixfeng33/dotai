@@ -8,7 +8,7 @@ import { constants, homedir, tmpdir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
-import { capEffort, claudeSessionRun, claudeTranscript, maxEffort, readProjectConfig } from './lead.mjs';
+import { capEffort, claudeSessionRun, claudeTranscript, maxEffort } from './lead.mjs';
 
 const NO_EXEC_RULES = ['--ignore-rules'];
 const ISOLATED_FEATURES = ['apps', 'plugins', 'remote_plugin', 'browser_use', 'browser_use_external', 'browser_use_full_cdp_access', 'computer_use', 'in_app_browser', 'in_app_local_automation', 'image_generation', 'skill_mcp_dependency_install', 'tool_suggest', 'multi_agent', 'multi_agent_v2', 'memories', 'chronicle'];
@@ -23,74 +23,9 @@ function managedCodexConfig() {
   return ['/etc/codex', '/Library/Managed Preferences/com.openai.codex.plist', `/Library/Managed Preferences/${user}/com.openai.codex.plist`].find((p) => existsSync(p));
 }
 
-export const MODELS = { agy: 'gemini-4-neon', claude: 'opus', codex: 'gpt-6.2-sol', 'gemini-api': 'gemini-4-neon' };
+export const MODELS = { agy: 'gemini-4-neon', claude: 'opus', codex: 'gpt-6.2-sol' };
 const CLAUDE_LIMIT = /hit your [a-z -]{0,20}limit|usage limit|rate[- ]?limit|quota reached|overloaded/iu;
 const AGY_LIMIT = /quota reached|usage limit|rate[- ]?limit|resource_exhausted|overloaded/iu;
-const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models';
-const GEMINI_TOOLS = [{ functionDeclarations: [
-  { name: 'read_file', description: 'Read a file inside cwd.', parameters: { type: 'OBJECT', properties: { path: { type: 'STRING' }, start_line: { type: 'INTEGER' }, end_line: { type: 'INTEGER' } }, required: ['path'] } },
-  { name: 'grep_files', description: 'Search tracked files with git grep -n -F.', parameters: { type: 'OBJECT', properties: { pattern: { type: 'STRING' }, path: { type: 'STRING' } }, required: ['pattern'] } },
-] }];
-
-export function geminiApiEnabled(root = process.cwd(), env = process.env) {
-  if (/^(?:0|false|off|no)$/iu.test(String(env.PSTACK_GEMINI_API ?? '').trim())) return false;
-  const cfg = readProjectConfig(root)?.geminiApi;
-  return !(cfg === false || cfg?.enabled === false);
-}
-
-function runGeminiTool(cwd, name, args = {}) {
-  const base = resolve(cwd);
-  if (name === 'read_file') {
-    const target = resolve(base, String(args.path ?? ''));
-    if ((!target.startsWith(`${base}/`) && target !== base) || !existsSync(target) || statSync(target).isDirectory()) return { error: 'not found' };
-    const lines = readFileSync(target, 'utf8').split('\n');
-    const start = Math.max(1, Number(args.start_line ?? 1));
-    const end = Math.min(lines.length, Number(args.end_line ?? start + 299));
-    return { total_lines: lines.length, content: lines.slice(start - 1, end).map((l, i) => `${start + i}: ${l}`).join('\n').slice(0, 32000) };
-  }
-  if (name === 'grep_files') {
-    const pattern = String(args.pattern ?? '').trim();
-    if (!pattern) return { error: 'empty pattern' };
-    const res = spawnSync('git', ['grep', '-n', '--no-color', '-I', '-F', pattern, ...(args.path ? ['--', String(args.path)] : [])], { cwd: base, encoding: 'utf8', timeout: 15000 });
-    return { matches: (res.stdout || '(no matches)').slice(0, 24000) };
-  }
-  return { error: `unknown tool: ${name}` };
-}
-
-async function askGeminiApi(prompt, { cwd, effortRoot, timeout, model, effort, offline, env = process.env }) {
-  const seat = `${model} @${effort ?? 'default'}`;
-  if (!geminiApiEnabled(effortRoot, env)) return { runtime: 'gemini-api', ok: false, skipped: 'disabled', seat, text: 'gemini-api disabled in config or PSTACK_GEMINI_API' };
-  const apiKey = String(env.GEMINI_API_KEY ?? '').trim();
-  if (!apiKey) return { runtime: 'gemini-api', ok: false, skipped: 'no-key', seat, text: 'GEMINI_API_KEY is not set' };
-  const url = `${String(env.GEMINI_API_ENDPOINT || GEMINI_ENDPOINT).replace(/\/$/u, '')}/${encodeURIComponent(model)}:generateContent`;
-  const contents = [{ role: 'user', parts: [{ text: prompt }] }];
-  const deadline = Date.now() + (timeout ?? IDLE_SECONDS) * 1000;
-  for (let turn = 0; turn < 12; turn += 1) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) return { runtime: 'gemini-api', ok: false, seat, text: `no answer within ${timeout ?? IDLE_SECONDS} seconds` };
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), Math.min(remaining, 180000));
-    let res;
-    try {
-      res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, body: JSON.stringify({ contents, ...(offline ? {} : { tools: GEMINI_TOOLS }), ...(effort ? { generationConfig: { thinkingConfig: { thinkingLevel: effort === 'xhigh' ? 'high' : effort } } } : {}) }), signal: ctrl.signal });
-    } catch (error) { return { runtime: 'gemini-api', ok: false, seat, text: `gemini-api fetch failed: ${error.message}` }; } finally { clearTimeout(timer); }
-    if (!res.ok) {
-      const body = (await res.text().catch(() => '')).slice(0, 240);
-      return { runtime: 'gemini-api', ok: false, seat, ...((res.status === 429 || /resource_exhausted|quota|rate[- ]?limit/iu.test(body)) && { limited: true }), text: `HTTP ${res.status}: ${body}` };
-    }
-    const data = await res.json();
-    const parts = data.candidates?.[0]?.content?.parts ?? [];
-    if (!parts.length) return { runtime: 'gemini-api', ok: false, seat, text: data.error?.message || 'gemini-api returned empty parts' };
-    contents.push({ role: 'model', parts });
-    const calls = parts.filter((part) => part.functionCall && typeof part.functionCall === 'object');
-    if (calls.length === 0) {
-      const text = parts.filter((part) => typeof part.text === 'string' && !part.thought).map((part) => part.text).join('').trim();
-      return text ? { runtime: 'gemini-api', ok: true, text, seat } : { runtime: 'gemini-api', ok: false, seat, text: 'gemini-api returned no text' };
-    }
-    contents.push({ role: 'user', parts: calls.map((call) => ({ functionResponse: { name: call.functionCall.name, response: runGeminiTool(cwd, call.functionCall.name, call.functionCall.args) } })) });
-  }
-  return { runtime: 'gemini-api', ok: false, seat, text: 'gemini-api exceeded 12 tool turns' };
-}
 
 export const otherRuntime = (env = process.env) => (env.CLAUDECODE ? 'codex' : 'claude');
 
@@ -228,7 +163,6 @@ const scratchBrief = (project, browser, prompt) =>
 export async function ask(runtime, prompt, { cwd = process.cwd(), effortRoot = cwd, timeout, idle = IDLE_SECONDS, model = MODELS[runtime], effort, hooks = false, userConfig = false, readDirs = [], bypass = false, reach = false, offline = false } = {}) {
   const max = maxEffort(effortRoot);
   effort = capEffort(effort ?? max, max);
-  if (runtime === 'gemini-api') return askGeminiApi(prompt, { cwd, effortRoot, timeout, model, effort, offline });
   const managed = runtime === 'codex' && !bypass && !reach && managedCodexConfig();
   if (managed) return { runtime, ok: false, text: `${managed} would still load over the command line; refusing to run` };
   const scratch = reach;
@@ -388,7 +322,7 @@ async function main(argv) {
   const sources = [...positional, values.prompt, promptFile].filter((source) => source !== undefined);
   let prompt = sources[0] ?? '';
   const timeout = values.timeout === undefined ? undefined : Number(values.timeout);
-  const usage = 'Usage: node .agents/pstack/cross.mjs [--to codex|claude|agy|gemini-api] [--model <model>] [--effort <level>] [--timeout <seconds>] [--reach | --bypass] (--prompt-file <path> | --prompt <prompt> | <prompt>)';
+  const usage = 'Usage: node .agents/pstack/cross.mjs [--to codex|claude|agy] [--model <model>] [--effort <level>] [--timeout <seconds>] [--reach | --bypass] (--prompt-file <path> | --prompt <prompt> | <prompt>)';
   if (help) {
     console.info(usage);
     return 0;

@@ -213,3 +213,27 @@ test('modelsOverrides renders project seat overrides into .claude/pstack-models.
   assert.notEqual(refused.status, 0);
   assert.match(`${refused.stdout}${refused.stderr}`, /modelsOverrides must map role names/);
 });
+
+test('generated validates optional sources glob lists and always booleans', () => {
+  const { dir, cli } = sandbox();
+  const good = project(dir, 'gen-good', {
+    config: {
+      ...CONFIG,
+      generated: [{ paths: ['gen/**'], sources: ['src/**'], command: 'pnpm gen', always: true }],
+    },
+    agents: '# App\n',
+  });
+  const ok = cli('apply', good);
+  assert.equal(ok.status, 0, `${ok.stdout}${ok.stderr}`);
+
+  const badSources = project(dir, 'gen-bad-sources', {
+    config: {
+      ...CONFIG,
+      generated: [{ paths: ['gen/**'], sources: [], command: 'pnpm gen', always: true }],
+    },
+    agents: '# App\n',
+  });
+  const refused = cli('apply', badSources);
+  assert.notEqual(refused.status, 0);
+  assert.match(`${refused.stdout}${refused.stderr}`, /generated must list entries/);
+});

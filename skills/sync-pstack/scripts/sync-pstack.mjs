@@ -559,9 +559,21 @@ function validate(config) {
   if (
     generated !== undefined &&
     (!Array.isArray(generated) ||
-      generated.some((entry) => typeof entry?.command !== 'string' || !entry.command.trim() || !Array.isArray(entry.paths) || entry.paths.length === 0 || entry.paths.some((glob) => typeof glob !== 'string' || !glob)))
+      generated.some(
+        (entry) =>
+          typeof entry?.command !== 'string' ||
+          !entry.command.trim() ||
+          !Array.isArray(entry.paths) ||
+          entry.paths.length === 0 ||
+          entry.paths.some((glob) => typeof glob !== 'string' || !glob) ||
+          (entry.always !== undefined && typeof entry.always !== 'boolean') ||
+          (entry.sources !== undefined &&
+            (!Array.isArray(entry.sources) ||
+              entry.sources.length === 0 ||
+              entry.sources.some((glob) => typeof glob !== 'string' || !glob)))
+      ))
   ) {
-    throw new Error('generated must list entries of { "paths": [<globs>], "command": "<command>" }, each with at least one glob');
+    throw new Error('generated must list entries of { "paths": [<globs>], "command": "<command>", "always"?: boolean, "sources"?: [<globs>] }, with non-empty glob arrays');
   }
   const modelsOverrides = config.modelsOverrides;
   if (

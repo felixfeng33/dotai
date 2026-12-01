@@ -154,20 +154,44 @@ function readCorpusText(root) {
     'scripts',
   ];
   const chunks = [];
+  const addFile = (file) => {
+    if (!/\.(?:[cm]?[jt]sx?|json|ya?ml|md|mdc|sh)$/u.test(file)) return;
+    try {
+      chunks.push({
+        file: path.relative(root, file).split(path.sep).join('/'),
+        text: readFileSync(file, 'utf-8'),
+      });
+    } catch {
+      // skip unreadable files
+    }
+  };
   for (const rel of roots) {
     const full = path.join(root, rel);
     if (!existsSync(full)) continue;
     const stat = statSync(full);
     const files = stat.isDirectory() ? walkFiles(full, { maxDepth: 5 }) : [full];
-    for (const file of files) {
-      if (!/\.(?:[cm]?[jt]sx?|json|ya?ml|md|mdc|sh)$/u.test(file)) continue;
-      try {
-        chunks.push({
-          file: path.relative(root, file).split(path.sep).join('/'),
-          text: readFileSync(file, 'utf-8'),
-        });
-      } catch {
-        // skip unreadable files
+    for (const file of files) addFile(file);
+  }
+  const packagesDir = path.join(root, 'packages');
+  if (existsSync(packagesDir)) {
+    for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const pkg = path.join(packagesDir, entry.name, 'package.json');
+      if (existsSync(pkg)) addFile(pkg);
+    }
+  }
+  const appsDir = path.join(root, 'apps');
+  if (existsSync(appsDir)) {
+    for (const entry of readdirSync(appsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const appRoot = path.join(appsDir, entry.name);
+      const pkg = path.join(appRoot, 'package.json');
+      if (existsSync(pkg)) addFile(pkg);
+      for (const sub of ['scripts', 'tests']) {
+        const subDir = path.join(appRoot, sub);
+        if (existsSync(subDir)) {
+          for (const file of walkFiles(subDir, { maxDepth: 4 })) addFile(file);
+        }
       }
     }
   }
@@ -183,7 +207,7 @@ function scanScripts(root) {
     const fullDir = path.join(root, relDir);
     for (const entry of readdirSync(fullDir, { withFileTypes: true })) {
       if (!entry.isFile()) continue;
-      if (!/\.(?:[cm]?js|ts)$/u.test(entry.name)) continue;
+      if (!/\.(?:[cm]?js|ts|sh)$/u.test(entry.name)) continue;
       const rel = `${relDir}/${entry.name}`;
       const full = path.join(root, rel);
       const lines = lineCount(full);
@@ -232,6 +256,21 @@ function scanScripts(root) {
   };
 }
 
+function countBaselineEntries(node) {
+  if (Array.isArray(node)) return node.length;
+  if (!node || typeof node !== 'object') return 0;
+  if (Array.isArray(node.findings)) return node.findings.length;
+  let total = 0;
+  let nested = false;
+  for (const value of Object.values(node)) {
+    if (Array.isArray(value) || (value && typeof value === 'object')) {
+      nested = true;
+      total += countBaselineEntries(value);
+    }
+  }
+  return nested ? total : Object.keys(node).length;
+}
+
 function scanLandingAndChecks(root) {
   const pstack = readJson(path.join(root, '.agents/pstack.json'));
   const landChecks = Array.isArray(pstack?.landChecks) ? pstack.landChecks : [];
@@ -241,6 +280,7 @@ function scanLandingAndChecks(root) {
         .map((entry) => ({
           command: entry.command,
           paths: entry.paths ?? [],
+          ...(Array.isArray(entry.sources) ? { sources: entry.sources } : {}),
         }))
     : [];
 
@@ -253,7 +293,7 @@ function scanLandingAndChecks(root) {
       checkFile = candidate;
       const text = readFileSync(full, 'utf-8');
       landSteps = (text.match(/\bland:\s*true\b/gu) ?? []).length;
-      auditSteps = (text.match(/\baudit:\s*true\b/gu) ?? []).length;
+      auditSteps = (text.match(/\baudit:\s*true\b|\boptIn:\s*['"]--audit['"]/gu) ?? []).length;
       break;
     }
   }
@@ -263,13 +303,7 @@ function scanLandingAndChecks(root) {
     if (!/-baseline\.json$/u.test(file)) continue;
     const rel = path.relative(root, file).split(path.sep).join('/');
     const parsed = readJson(file);
-    let entries = 0;
-    if (Array.isArray(parsed)) entries = parsed.length;
-    else if (parsed && typeof parsed === 'object') {
-      entries = Array.isArray(parsed.findings)
-        ? parsed.findings.length
-        : Object.keys(parsed).length;
-    }
+    const entries = countBaselineEntries(parsed);
     baselines.push({ entries, lines: lineCount(file), path: rel });
   }
   baselines.sort((a, b) => b.entries - a.entries);

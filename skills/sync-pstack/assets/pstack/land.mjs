@@ -20,18 +20,12 @@
 // names every one that fails, then exits without committing. Those checks run
 // without PSTACK_LAND_CHECK, and one that reads commit messages sees only the
 // commits already made. A --dry check stopped at 55 minutes exits 1, not 75.
-// When every path a rebase of this checkout conflicts on matches the globs of
-// a `generated` entry in the config, it takes <branch>'s side of those paths,
-// runs each matching entry's command to rebuild them from the merged sources,
-// stages what the command wrote and continues the rebase. A failed command
-// puts the conflicts back, and a write outside the entry's globs, staged or
-// not, stops it with the rebase in progress, as any other conflict does.
-// land.mjs also runs an `always` entry's command once both halves are rebased,
-// unless the rebase already ran it or the task changes only companion files.
-// It folds what the command wrote into the task's commit, and what it wrote in
-// files the companion tracks into the task's companion commit, which it starts
-// when the task has none. The config's `landChecks` run before each --check on
-// every land.
+// On rebase conflicts confined to `generated` globs, land.mjs takes <branch>'s
+// side, rebuilds them, and continues; failure or out-of-glob writes restore
+// conflicts and stop.
+// land.mjs also runs an `always` entry once rebased unless it already ran, only
+// companion files changed, or its `sources` globs miss every changed path,
+// folding output into both commits. `landChecks` run before each --check.
 // When the config names a `companion` whose git directory `companion.dir` is
 // in the checkout, that repository tracks the files this checkout's git
 // ignores through `companion.list`, and the task's changes there land in push
@@ -406,8 +400,15 @@ function rebuild(paths, owners) {
   return spawnSync('git', ['rebase', '--continue'], { encoding: 'utf8', env: { ...process.env, GIT_EDITOR: 'true' } });
 }
 
+function touchesSources({ paths, sources }) {
+  if (!Array.isArray(sources) || sources.length === 0) return true;
+  const specs = ['--', ...sources.concat(paths).map((glob) => `:(glob)${glob}`)];
+  const hit = (run, base) => nul(run('diff', '-z', '--name-only', base, 'HEAD', ...specs).stdout).length > 0;
+  return (landing.own && hit(git, fetched.own)) || Boolean(pair && landing.theirs && hit(cgit, fetched.theirs));
+}
+
 function refresh() {
-  const owners = generated.filter((entry) => entry.always && !rebuilt.has(entry));
+  const owners = generated.filter((entry) => entry.always && !rebuilt.has(entry) && touchesSources(entry));
   if (!landing.own || owners.length === 0) return;
   const rerun = 'then run land.mjs again without --message.';
   const { own, theirs } = regenerate(owners, (command) => fail(`${command} failed while rebuilding its generated paths after the rebase. Fix the cause, ${rerun}`), `Add or discard those files, ${rerun}`);

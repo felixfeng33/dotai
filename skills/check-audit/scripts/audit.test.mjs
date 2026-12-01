@@ -29,9 +29,22 @@ test('auditRepo reports landing, hooks, scripts, baselines, and events', () => {
     write(
       root,
       'tooling/scripts/check.mjs',
-      'const steps = [{ name: "a", land: true }, { name: "b", land: true }, { name: "c", audit: true }];\n'
+      'const steps = [{ name: "a", land: true }, { name: "b", land: true }, { name: "c", audit: true }, { name: "d", optIn: "--audit" }];\n'
     );
     write(root, 'tooling/scripts/used.mjs', 'console.log("ok");\n');
+    write(root, 'tooling/scripts/pkg-used.mjs', 'console.log("pkg");\n');
+    write(root, 'tooling/scripts/app-used.mjs', 'console.log("app");\n');
+    write(root, 'tooling/scripts/dead.sh', '#!/bin/sh\necho dead\n');
+    write(
+      root,
+      'packages/core/package.json',
+      JSON.stringify({ scripts: { build: 'node ../../tooling/scripts/pkg-used.mjs' } })
+    );
+    write(
+      root,
+      'apps/web/tests/setup.ts',
+      "import '../../../tooling/scripts/app-used.mjs';\n"
+    );
     write(
       root,
       'tooling/scripts/orphan.mjs',
@@ -64,6 +77,16 @@ test('auditRepo reports landing, hooks, scripts, baselines, and events', () => {
       'tooling/scripts/demo-baseline.json',
       JSON.stringify(Array.from({ length: 105 }, (_, i) => `f-${i}`))
     );
+    write(
+      root,
+      'tooling/scripts/nested-baseline.json',
+      JSON.stringify({
+        'rule/a': {
+          'packages/a.ts': Array.from({ length: 60 }, (_, i) => `a-${i}`),
+          'packages/b.ts': Array.from({ length: 55 }, (_, i) => `b-${i}`),
+        },
+      })
+    );
     const now = Date.parse('2026-12-01T12:00:00Z');
     write(
       root,
@@ -83,10 +106,19 @@ test('auditRepo reports landing, hooks, scripts, baselines, and events', () => {
 
     assert.equal(result.landing.landChecks.length, 1);
     assert.equal(result.landing.landSteps, 2);
-    assert.equal(result.landing.auditSteps, 1);
+    assert.equal(result.landing.auditSteps, 2);
     assert.equal(result.landing.alwaysGenerated.length, 1);
-    assert.equal(result.landing.largeBaselines.length, 1);
-    assert.equal(result.scripts.orphans.map((o) => o.path).includes('tooling/scripts/orphan.mjs'), true);
+    assert.equal(result.landing.largeBaselines.length, 2);
+    assert.equal(
+      result.landing.largeBaselines.find((b) => b.path === 'tooling/scripts/nested-baseline.json')
+        ?.entries,
+      115
+    );
+    const orphanPaths = result.scripts.orphans.map((o) => o.path);
+    assert.equal(orphanPaths.includes('tooling/scripts/orphan.mjs'), true);
+    assert.equal(orphanPaths.includes('tooling/scripts/dead.sh'), true);
+    assert.equal(orphanPaths.includes('tooling/scripts/pkg-used.mjs'), false);
+    assert.equal(orphanPaths.includes('tooling/scripts/app-used.mjs'), false);
     assert.equal(result.scripts.oversized[0].path, 'tooling/scripts/orphan.mjs');
     assert.equal(result.scripts.retired[0].path, 'tooling/scripts/orphan.mjs');
     assert.equal(result.hooks.missingScripts.length, 1);

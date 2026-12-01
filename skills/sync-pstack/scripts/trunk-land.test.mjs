@@ -339,3 +339,45 @@ test('land rebases companion before restarting on moved helpers, restarts on com
   assert.doesNotMatch(removed.stdout, /goes on in a new process/);
   assert.equal(git(solo.remote, 'show', 'next:a.txt'), 'two');
 });
+
+test('land runs always-generated entry only when sources or paths match changed files', () => {
+  const { dir, remote, clone, message } = trunk();
+  cpSync(HELPERS, join(clone, '.agents/pstack'), { recursive: true });
+  const runsFile = join(dir, 'gen-runs.log');
+  const genScript = join(dir, 'gen.mjs');
+  writeFileSync(
+    genScript,
+    `import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';\nmkdirSync('gen', { recursive: true });\nappendFileSync(${JSON.stringify(runsFile)}, 'run\\n');\nwriteFileSync('gen/out.txt', 'generated\\n');\n`
+  );
+  const config = {
+    ...JSON.parse(readFileSync(join(clone, '.agents/pstack.json'), 'utf8')),
+    generated: [
+      {
+        paths: ['gen/out.txt'],
+        sources: ['src/**'],
+        command: `${JSON.stringify(process.execPath)} ${JSON.stringify(genScript)}`,
+        always: true,
+      },
+    ],
+  };
+  writeFileSync(join(clone, '.agents/pstack.json'), JSON.stringify(config));
+  git(clone, 'add', '--all');
+  git(clone, 'commit', '--quiet', '-m', 'configure scoped always generator');
+  git(clone, 'push', '--quiet', 'origin', 'HEAD:next');
+  git(clone, 'fetch', '--quiet', 'origin');
+  git(clone, 'config', 'pstack.delivery', 'push');
+
+  // Unrelated change skips the scoped generator.
+  writeFileSync(join(clone, 'docs.md'), 'note\n');
+  const skipped = spawnSync(process.execPath, ['.agents/pstack/land.mjs', '--message', message(GOOD)], { cwd: clone, encoding: 'utf8', env: ENV });
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.equal(existsSync(runsFile), false, 'scoped always generator must skip on unrelated edits');
+
+  // Matching source change runs the scoped generator and folds its output.
+  mkdirSync(join(clone, 'src'), { recursive: true });
+  writeFileSync(join(clone, 'src/index.ts'), 'export const x = 1;\n');
+  const matched = spawnSync(process.execPath, ['.agents/pstack/land.mjs', '--message', message(GOOD)], { cwd: clone, encoding: 'utf8', env: ENV });
+  assert.equal(matched.status, 0, matched.stderr);
+  assert.equal(readFileSync(runsFile, 'utf8').trim(), 'run');
+  assert.equal(git(remote, 'show', 'next:gen/out.txt'), 'generated');
+});

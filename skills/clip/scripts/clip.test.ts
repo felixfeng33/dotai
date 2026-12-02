@@ -11,6 +11,7 @@ import {
   checkBar,
   checkCaption,
   checkPair,
+  checkSubCaption,
   checkTitle,
   checkTrail,
   CLIP,
@@ -18,6 +19,7 @@ import {
   contentBox,
   fitCrop,
   fixCaption,
+  fixSubCaption,
   openClip,
   padBox,
   pageColor,
@@ -299,7 +301,19 @@ describe('captions, titles, crop, and rendering', () => {
     expect(() => checkCaption('Draw a note then type a long label in it')).toThrow(`more than ${CLIP.captionWords} words`)
     expect(fixCaption(' sketch with the pen. ')).toBe('Sketch with the pen')
 
-    expect(captionWindows([{ t: 0.5, text: 'Draw a note' }, { t: 2, text: '[R]' }, { t: 7.9, text: '[Esc]' }], 8).map(x => [x.from, x.to])).toEqual([[0.5, 2], [2, 7.9], [7.9, 9.1]])
+    expect(() => checkSubCaption('画一张便签')).not.toThrow()
+    expect(() => checkSubCaption('[Cmd] [Enter] 插入分页符')).not.toThrow()
+    expect(() => checkSubCaption('')).toThrow('needs text or keys')
+    expect(() => checkSubCaption('画一张便签。')).toThrow('without a period')
+    expect(() => checkSubCaption('这是一段故意写得非常非常长超过二十四个字限制的双语副字幕内容')).toThrow('more than 24 characters')
+    expect(fixSubCaption(' 画一张便签。 ')).toBe('画一张便签')
+    expect(reviewTake(take([{ t: 0.4, text: 'Draw a note', sub: '画一张便签。' }]), []).fixes).toEqual(['secondary caption "画一张便签。" renders as "画一张便签"'])
+
+    expect(captionWindows([{ t: 0.5, text: 'Draw a note', sub: '画一张便签' }, { t: 2, text: '[R]' }, { t: 7.9, text: '[Esc]' }], 8)).toEqual([
+      { from: 0.5, to: 2, text: 'Draw a note', sub: '画一张便签' },
+      { from: 2, to: 7.9, text: '[R]' },
+      { from: 7.9, to: 9.1, text: '[Esc]' },
+    ])
 
     expect(() => checkTitle('board', 'draw it the size you drag')).not.toThrow()
     expect(() => checkTitle('Board', 'draw it')).toThrow('one lowercase word')
@@ -324,6 +338,11 @@ describe('captions, titles, crop, and rendering', () => {
     expect(headLum).toBeLessThan(35)
     const page = Bun.spawnSync(['ffmpeg', '-v', 'error', '-i', out, '-vf', `crop=100:100:220:${CLIP.pairHead.height + 150},extractplanes=y,scale=1:1:flags=area`, '-f', 'rawvideo', '-']).stdout
     expect([...page].map(v => Math.round((v - 16) / 7))).toEqual(Array.from({ length: 30 }, (_, n) => n))
+
+    const biOut = join(dir, 'bilingual.mp4')
+    await renderClip(clip, biOut, { bar: { tag: 'board', title: 'notes' }, captions: [{ t: 0.1, text: 'Draw a note', sub: '画一张便签' }] })
+    const [bw, bh] = Bun.spawnSync(['ffprobe', '-v', 'error', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', biOut]).stdout.toString().trim().split(',').map(Number)
+    expect([bw, bh]).toEqual([540, 400 + CLIP.pairHead.bilingualHeight])
   }, 60_000)
 
   test('hides a parked cursor, fades it once it rests, and shows it again as it moves', async () => {

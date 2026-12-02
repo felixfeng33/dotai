@@ -15,7 +15,8 @@ type DragData = { items: { mimeType: string; data: string }[]; dragOperationsMas
 
 // Every clip (X, wide, pair, repro) shares one black head on top and no footer, so titles and captions stay in one spot and player controls never cover them (the owner, 2026-11-25, 2026-12-02: "latest design use black header"). Sizes in CSS px.
 // A 26 px caption matched the pages' body text and competed with it (the owner, 2026-11-25), so the head's caption is 20 px.
-const PAIR_HEAD = { height: 66, stillHeight: 44, stillTitlePx: 16, padPx: 24, titleTop: 10, titlePx: 14, captionTop: 30, captionH: 28, captionPx: 20 }
+// Optional bilingual mode adds a secondary subtitle line under the primary English caption while keeping single-language English as default (felixfeng33, 2026-12-02: "1并且默认是 单英语").
+const PAIR_HEAD = { height: 66, bilingualHeight: 88, stillHeight: 44, stillTitlePx: 16, padPx: 24, titleTop: 10, titlePx: 14, captionTop: 30, captionH: 28, captionPx: 20, subPx: 14 }
 // X documents 16:9, 1:1, 4:5, 2:3 and 9:16 video. A clip with its black head is 2:3 (the owner, 2026-11-21, 2026-12-02).
 const X_RATIO = { clip: 3 / 2 }
 const x: View = { width: 540, height: 540 * X_RATIO.clip - PAIR_HEAD.height, scale: 2 }
@@ -91,6 +92,7 @@ export const RULES: { rule: string; check: string }[] = [
   { rule: `Nothing on screen sits still for more than ${CLIP.stillMaxS} s, or ${CLIP.endHoldS} s at the end. Render cuts the extra still frames on its own, but never takes a caption under ${CLIP.beatMinS} s and never cuts a hold the scene marks with \`read(ms)\`.`, check: 'squeezePlan, renderTake' },
   { rule: 'A caption is white text on black inside the top head, so it never reads as page text or sits behind player controls. Keys show as white keycaps in it.', check: 'captionHtml, renderClip' },
   { rule: `A caption is a short sentence of at most ${CLIP.captionWords} words with no closing period. It starts with a capital, unless it starts with a [Key]. It speaks to a viewer on a Mac in Chrome, in Mac keys, and names no platform or browser (the owner, 2026-11-23). Render fixes the capital and the period on its own.`, check: 'checkCaption, fixCaption' },
+  { rule: `Clips default to single-language English captions; pass an optional second line to \`beat(text, sub)\` for opt-in bilingual captions, expanding the black head to ${CLIP.pairHead.bilingualHeight} px with the secondary line at ${CLIP.pairHead.subPx} px in gray below the primary caption.`, check: 'checkSubCaption, fixSubCaption, renderClip' },
   { rule: 'A caption switches on as its action starts and off as the next one starts, with no fade.', check: 'captionOverlay' },
   { rule: `The drawn cursor shrinks toward its tip and fades out over ${CLIP.cursorFadeS} s once it has rested ${CLIP.cursorIdleS} s with no button down, and grows back as it moves, so a scene never moves it off the result. A cursor \`place\` parks stays hidden until it first moves.`, check: 'drawCursor, Clip' },
   { rule: `While a button is down, the drawn cursor stays within ${CLIP.heldLagPx} px of the pointer and never turns back on its own.`, check: 'checkTrail' },
@@ -117,8 +119,8 @@ export const RULES: { rule: string; check: string }[] = [
   },
 ]
 
-/** One caption, from the second it starts: a short sentence, keys in brackets, or both, such as `Draw a note` or `[N] [Enter]`. */
-export type Beat = { t: number; text: string }
+/** One caption, from the second it starts: a short sentence, keys in brackets, or both, such as `Draw a note` or `[N] [Enter]`, plus an optional secondary-language line (`sub`) for opt-in bilingual mode. */
+export type Beat = { t: number; text: string; sub?: string }
 export type Crop = { x: number; y: number; w: number; h: number }
 /** One recording: the raw video, where the clip starts and ends in it, the page clock its trail starts at, the crop and the captions, the page size it filmed, and the page's usual text size in the crop. */
 export type Take = {
@@ -407,9 +409,9 @@ export class Clip {
     this.startMs = Date.now() - this.t0
   }
 
-  /** Starts a caption now, as its action starts. */
-  beat(text: string) {
-    this.captions.push({ t: (Date.now() - this.t0 - this.startMs) / 1000, text })
+  /** Starts a caption now, as its action starts. Pass `sub` to opt into a secondary bilingual line below the primary English caption. */
+  beat(text: string, sub?: string) {
+    this.captions.push({ t: (Date.now() - this.t0 - this.startMs) / 1000, text, ...(sub !== undefined ? { sub } : {}) })
   }
 
   still(name: string) {
@@ -581,6 +583,23 @@ export const fixCaption = (text: string) => {
   return t.charAt(0).toUpperCase() + t.slice(1)
 }
 
+/** Trims surrounding whitespace and a trailing period or CJK full stop from an optional secondary caption line. */
+export const fixSubCaption = (text: string) => text.trim().replace(/[.。]$/, '')
+
+const CJK_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/
+
+export function checkSubCaption(text: string) {
+  const t = text.trim()
+  if (!t) throw new Error('a secondary caption needs text or keys')
+  if (/[.。]$/.test(t)) throw new Error(`secondary caption "${text}" ends without a period`)
+  const plain = t.replace(/\[[^\]]+\]/g, '').trim()
+  if (CJK_RE.test(plain)) {
+    if (plain.replace(/\s+/g, '').length > 24) throw new Error(`secondary caption "${text}" has more than 24 characters; say it shorter`)
+  } else if (plain && plain.split(/\s+/).length > CLIP.captionWords) {
+    throw new Error(`secondary caption "${text}" has more than ${CLIP.captionWords} words; say it shorter`)
+  }
+}
+
 export function checkTitle(tag: string, title: string) {
   if (!/^[a-z]{2,12}$/.test(tag)) throw new Error(`tag "${tag}" must be one lowercase word, such as board or table`)
   if (title !== title.toLowerCase() || title.split(/\s+/).length > CLIP.titleWords)
@@ -625,6 +644,15 @@ export function reviewTake(take: Take, trail: TrailRow[], { x = isX(take), cutS 
       checkCaption(fixed)
     } catch (e) {
       fails.push((e as Error).message)
+    }
+    if (c.sub !== undefined) {
+      const fixedSub = fixSubCaption(c.sub)
+      if (fixedSub !== c.sub) fixes.push(`secondary caption "${c.sub}" renders as "${fixedSub}"`)
+      try {
+        checkSubCaption(fixedSub)
+      } catch (e) {
+        fails.push((e as Error).message)
+      }
     }
   }
   if (!take.captions.length) suggests.push('the clip has no captions, and a muted autoplay shows nothing to read; add a beat per action')
@@ -676,7 +704,11 @@ export async function cut(take: Take, raw: string): Promise<Beat[]> {
   const vf = [crop && `crop=${crop.w * s}:${crop.h * s}:${crop.x * s}:${crop.y * s}`, `fps=${CLIP.fps}`].filter(Boolean).join(',')
   const from = (take.startMs / 1000 - CLIP.stillLeadS).toFixed(3)
   await run(['ffmpeg', '-v', 'error', '-y', '-ss', from, '-to', (take.endMs / 1000).toFixed(3), '-i', take.video, '-vf', vf, '-an', '-c:v', 'libx264', '-crf', '16', '-pix_fmt', 'yuv420p', raw])
-  return take.captions.map(c => ({ t: Math.round((c.t + CLIP.stillLeadS) * 1000) / 1000, text: fixCaption(c.text) }))
+  return take.captions.map(c => ({
+    t: Math.round((c.t + CLIP.stillLeadS) * 1000) / 1000,
+    text: fixCaption(c.text),
+    ...(c.sub !== undefined ? { sub: fixSubCaption(c.sub) } : {}),
+  }))
 }
 
 /** The stretches of a video with `scale` pixels per CSS pixel where nothing on screen changes, as [from, to] seconds. */
@@ -743,8 +775,13 @@ async function squeeze(raw: string, cuts: [number, number][], out: string) {
   await run(['ffmpeg', '-v', 'error', '-y', '-i', raw, '-vf', `select='not(${drop})',setpts=N/(${CLIP.fps}*TB)`, '-an', '-c:v', 'libx264', '-crf', '16', '-pix_fmt', 'yuv420p', '-r', String(CLIP.fps), out])
 }
 
-export function captionWindows(beats: Beat[], duration: number): { from: number; to: number; text: string }[] {
-  return beats.map((s, i) => ({ from: s.t, to: i + 1 < beats.length ? beats[i + 1].t : Math.max(duration, s.t + CLIP.beatMinS), text: s.text }))
+export function captionWindows(beats: Beat[], duration: number): { from: number; to: number; text: string; sub?: string }[] {
+  return beats.map((s, i) => ({
+    from: s.t,
+    to: i + 1 < beats.length ? beats[i + 1].t : Math.max(duration, s.t + CLIP.beatMinS),
+    text: s.text,
+    ...(s.sub !== undefined ? { sub: s.sub } : {}),
+  }))
 }
 
 // A caption cuts on its action the way subtitles cut on speech (the owner's pick, 2026-11-19; "fade the captions" reverses it).
@@ -760,7 +797,9 @@ const KEYCAP = 'display:inline-block;min-width:1.4em;text-align:center;padding:3
 
 // A caption in the page's own colors read as page text and got missed, and the owner picked a black footer over a black pill (2026-11-19).
 const FOOT_BG = '#0a0a0a'
-const caption = (px: number) => `display:inline-flex;align-items:center;gap:${Math.round(px * 0.3)}px;font:700 ${px}px/1 Inter;color:#fff;padding:2px`
+const FONT_STACK = "Inter,'PingFang SC','Hiragino Sans GB','Noto Sans CJK SC','Microsoft YaHei',sans-serif"
+const caption = (px: number) => `display:inline-flex;align-items:center;gap:${Math.round(px * 0.3)}px;font:700 ${px}px/1 ${FONT_STACK};color:#fff;padding:2px`
+const subCaption = (px: number) => `display:inline-flex;align-items:center;gap:${Math.round(px * 0.25)}px;font:600 ${px}px/1.15 ${FONT_STACK};color:#a3a3a3;padding:1px 2px`
 // A footer label was easy to miss, so each side shows as a badge (the owner, 2026-11-20), red before and green after, the way a diff marks removed and added lines (the owner, 2026-11-22).
 const SIDES = ['Before', 'After'] as const
 const SIDE_COLOR: Record<(typeof SIDES)[number], string> = { Before: '#ef4444', After: '#16a34a' }
@@ -783,12 +822,12 @@ export type Bar = { tag: string; title: string }
 const face = (family: string, weight: number, file: string) => `@font-face{font-family:${family};font-weight:${weight};src:url(data:font/ttf;base64,${readFileSync(file).toString('base64')})}`
 const fontStyle = () => `<style>${face('Inter', 700, `${ASSETS}/Inter-Bold.ttf`)}body{margin:0;background:transparent}</style>`
 
-/** Every clip's black head, with the title on its first line, small and gray; render lays each caption on its second. A still has no caption, so its head holds the title alone, in white. */
-const headHtml = (bar: Bar | undefined, width: number, still = false) => {
-  const { height, stillHeight, stillTitlePx, padPx, titleTop, titlePx } = CLIP.pairHead
+/** Every clip's black head, with the title on its first line, small and gray; render lays each caption on its second (and optional secondary bilingual line below). A still has no caption, so its head holds the title alone, in white. */
+const headHtml = (bar: Bar | undefined, width: number, still = false, height = CLIP.pairHead.height) => {
+  const { stillHeight, stillTitlePx, padPx, titleTop, titlePx } = CLIP.pairHead
   const line = still
-    ? `top:0;bottom:0;align-items:center;font:700 ${stillTitlePx}px/1.25 Inter;color:#fff`
-    : `top:${titleTop}px;font:700 ${titlePx}px/1.25 Inter;color:#d4d4d4`
+    ? `top:0;bottom:0;align-items:center;font:700 ${stillTitlePx}px/1.25 ${FONT_STACK};color:#fff`
+    : `top:${titleTop}px;font:700 ${titlePx}px/1.25 ${FONT_STACK};color:#d4d4d4`
   const title = bar
     ? `<div id="bar" style="position:absolute;left:${padPx}px;right:${padPx}px;${line};white-space:nowrap;overflow:hidden;display:flex;gap:0.3em"><span style="flex:none;color:#737373">${esc(bar.tag)} /</span><span style="flex:none">${esc(bar.title)}</span></div>`
     : ''
@@ -817,7 +856,10 @@ export async function renderClip(
   // A bug clip's bar names its browser, route and build, which no title rule fits.
   if (bar && !route) checkTitle(bar.tag, bar.title)
   let titlePx: number | undefined
-  captions.forEach(c => checkCaption(c.text))
+  captions.forEach(c => {
+    checkCaption(c.text)
+    if (c.sub !== undefined) checkSubCaption(c.sub)
+  })
   const [pixels, duration] = (
     await run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width:format=duration', '-of', 'default=nw=1:nk=1', clip])
   )
@@ -827,19 +869,24 @@ export async function renderClip(
   const width = pixels / scale
   const dir = mkdtempSync(join(tmpdir(), 'clip-'))
   const windows = captionWindows(captions, duration)
-  const top = (bar || windows.length ? CLIP.pairHead.height : 0) * scale
+  const bilingual = windows.some(w => !!w.sub)
+  const headH = bilingual ? CLIP.pairHead.bilingualHeight : CLIP.pairHead.height
+  const top = (bar || windows.length ? headH : 0) * scale
   try {
     const browser = await chromium.launch()
     try {
       const page = await browser.newPage({ deviceScaleFactor: scale })
       const style = fontStyle()
       for (const [i, w] of windows.entries()) {
-        await page.setContent(`${style}<div id="keys" style="${caption(CLIP.pairHead.captionPx)}">${captionHtml(w.text)}</div>`)
+        const inner = w.sub
+          ? `<div id="keys" style="display:inline-flex;flex-direction:column;align-items:flex-start;gap:4px"><div style="${caption(CLIP.pairHead.captionPx)}">${captionHtml(w.text)}</div><div style="${subCaption(CLIP.pairHead.subPx)}">${captionHtml(w.sub)}</div></div>`
+          : `<div id="keys" style="${caption(CLIP.pairHead.captionPx)}">${captionHtml(w.text)}</div>`
+        await page.setContent(`${style}${inner}`)
         await page.evaluate(() => document.fonts.ready)
         await page.locator('#keys').screenshot({ path: join(dir, `keys-${i}.png`), omitBackground: true })
       }
       if (top) {
-        await page.setContent(`${style}${headHtml(bar, width)}`)
+        await page.setContent(`${style}${headHtml(bar, width, false, headH)}`)
         if (bar) titlePx = await fitTitle(page, CLIP.pairHead.titlePx)
         await page.locator('#head').screenshot({ path: join(dir, 'bar.png') })
       }
@@ -854,8 +901,9 @@ export async function renderClip(
     windows.forEach((w, i) => {
       inputs.push(...loop(join(dir, `keys-${i}.png`)))
       // With no title, the caption sits in the middle of the head.
-      const { padPx, captionTop, captionH, height } = CLIP.pairHead
-      const y = bar ? `${captionTop * scale}+(${captionH * scale}-h)/2` : `(${height * scale}-h)/2`
+      const { padPx, captionTop, captionH } = CLIP.pairHead
+      const slotH = bilingual ? headH - captionTop - 6 : captionH
+      const y = bar ? `${captionTop * scale}+(${slotH * scale}-h)/2` : `(${headH * scale}-h)/2`
       graph += `;${captionOverlay(w, `v${i}`, `${layers.length + i}:v`, `v${i + 1}`, { x: String(padPx * scale), y })}`
     })
     // A window edge sits half a frame before its frame, so a mark never shows a frame early or late.
@@ -1297,6 +1345,7 @@ export async function renderCompare(before: string, after: string, out: string, 
   const scale = take.view?.scale ?? 1
   const [width, height] = await pageSize(pages[1].clip, scale)
   const texts = pages[1].captions.map(c => c.text)
+  const subs = pages[1].captions.map(c => c.sub)
   pages[0].captions.forEach((c, i) => {
     if (c.text !== texts[i]) review.suggests.push(`caption ${i + 1} reads "${c.text}" before and "${texts[i]}" after, and the clip shows the after one; caption both takes the same`)
   })
@@ -1334,14 +1383,17 @@ export async function renderCompare(before: string, after: string, out: string, 
     const place = (c: Card, x: number, y: number, from: number, to: number): Mark => ({ file: c.file, x: String(x - c.dx), y: String(y - c.dy), from, to })
     const copies = SIDES.map((side, i) => place(at.card[side], at.x[i], at.y[i], 0, end))
     if (canvas) {
-      captions = aligned.starts.map((f, i) => ({ t: (i ? f : 0) / CLIP.fps, text: texts[i] }))
+      captions = aligned.starts.map((f, i) => ({ t: (i ? f : 0) / CLIP.fps, text: texts[i], ...(subs[i] ? { sub: subs[i] } : {}) }))
       titlePx = (await renderClip(page, out, { bar: opts.bar, captions, scale: outScale, marks: copies })).titlePx
       return await finishCompare(review, out, take, titlePx, captions, after, pages[1].clip)
     }
     // Each part's first caption starts on the part's first frame, so a take's last caption never plays over the next part.
     const part = (b: number[], at: number, first: number) => b.map((f, i) => (i ? f + at : first))
     const starts = [...part(beats[0], 0, 0), ...part(beats[1], frames[0], frames[0]), ...part(aligned.starts, moved, frames[0] + frames[1])]
-    captions = starts.map((f, i) => ({ t: f / CLIP.fps, text: texts[i % texts.length] }))
+    captions = starts.map((f, i) => {
+      const idx = i % texts.length
+      return { t: f / CLIP.fps, text: texts[idx], ...(subs[idx] ? { sub: subs[idx] } : {}) }
+    })
     titlePx = (await renderClip(page, out, { bar: opts.bar, captions, scale, marks: copies, route: take.repro })).titlePx
 
   } finally {

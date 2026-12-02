@@ -308,15 +308,21 @@ describe('captions, titles, crop, and rendering', () => {
     expect(fitCrop({ x: -3, y: 11, w: 1201, h: 401 })).toEqual({ x: 0, y: 12, w: 1100, h: 400 })
   })
 
-  test('shrinks a long title to fit one line and keeps each page frame once in order under bars, captions, and marks', async () => {
+  test('renders every clip under one black head, shrinks a long title to fit, and keeps page frames in order', async () => {
+    expect(CLIP.x.height + CLIP.pairHead.height).toBe((CLIP.x.width * 3) / 2)
     const dir = mkdtempSync(join(tmpdir(), 'clip-render-'))
-    const [clip, mark, out] = [join(dir, 'page.mp4'), join(dir, 'mark.png'), join(dir, 'out.mp4')]
+    const [narrow, clip, mark, out] = [join(dir, 'narrow.mp4'), join(dir, 'page.mp4'), join(dir, 'mark.png'), join(dir, 'out.mp4')]
+    Bun.spawnSync(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'nullsrc=s=220x200:r=60:d=0.2', '-c:v', 'libx264', '-crf', '0', '-pix_fmt', 'yuv420p', narrow])
     Bun.spawnSync(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'nullsrc=s=540x400:r=60:d=0.5,geq=lum=16+N*7:cb=128:cr=128', '-c:v', 'libx264', '-crf', '0', '-pix_fmt', 'yuv420p', clip])
     Bun.spawnSync(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=20x10', '-frames:v', '1', mark])
-    expect((await renderClip(clip, join(dir, 'long.mp4'), { bar: { tag: 'markdown', title: 'keep your yaml front matter intact' } })).titlePx).toBeLessThan(CLIP.titlePx.max)
+    expect((await renderClip(narrow, join(dir, 'long.mp4'), { bar: { tag: 'markdown', title: 'keep your yaml front matter intact' } })).titlePx).toBeLessThan(CLIP.pairHead.titlePx)
     const short = await renderClip(clip, out, { bar: { tag: 'board', title: 'notes' }, captions: [{ t: 0.1, text: 'Draw a note' }], marks: [{ file: mark, x: '0', y: '0', from: 10, to: 20 }] })
-    expect(short.titlePx).toBe(CLIP.titlePx.max)
-    const page = Bun.spawnSync(['ffmpeg', '-v', 'error', '-i', out, '-vf', 'crop=100:100:220:230,extractplanes=y,scale=1:1:flags=area', '-f', 'rawvideo', '-']).stdout
+    expect(short.titlePx).toBe(CLIP.pairHead.titlePx)
+    const [w, h] = Bun.spawnSync(['ffprobe', '-v', 'error', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', out]).stdout.toString().trim().split(',').map(Number)
+    expect([w, h]).toEqual([540, 400 + CLIP.pairHead.height])
+    const headLum = Bun.spawnSync(['ffmpeg', '-v', 'error', '-i', out, '-vf', 'crop=10:10:0:0,extractplanes=y,scale=1:1:flags=area', '-frames:v', '1', '-f', 'rawvideo', '-']).stdout[0]
+    expect(headLum).toBeLessThan(35)
+    const page = Bun.spawnSync(['ffmpeg', '-v', 'error', '-i', out, '-vf', `crop=100:100:220:${CLIP.pairHead.height + 150},extractplanes=y,scale=1:1:flags=area`, '-f', 'rawvideo', '-']).stdout
     expect([...page].map(v => Math.round((v - 16) / 7))).toEqual(Array.from({ length: 30 }, (_, n) => n))
   }, 60_000)
 

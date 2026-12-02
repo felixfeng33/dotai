@@ -13,14 +13,14 @@ const MODIFIER_BITS: Record<Modifier, number> = { Alt: 1, Control: 2, Meta: 4, S
 // What CDP's Input.dragIntercepted hands back and Input.dispatchDragEvent takes.
 type DragData = { items: { mimeType: string; data: string }[]; dragOperationsMask: number }
 
-const BAR_PX = 80
-const FOOT_PX = 76
-// X documents 16:9, 1:1, 4:5, 2:3 and 9:16 video. A clip with its bars is 2:3 (the owner, 2026-11-21).
+// Every clip (X, wide, pair, repro) shares one black head on top and no footer, so titles and captions stay in one spot and player controls never cover them (the owner, 2026-11-25, 2026-12-02: "latest design use black header"). Sizes in CSS px.
+// A 26 px caption matched the pages' body text and competed with it (the owner, 2026-11-25), so the head's caption is 20 px.
+const PAIR_HEAD = { height: 66, stillHeight: 44, stillTitlePx: 16, padPx: 24, titleTop: 10, titlePx: 14, captionTop: 30, captionH: 28, captionPx: 20 }
+// X documents 16:9, 1:1, 4:5, 2:3 and 9:16 video. A clip with its black head is 2:3 (the owner, 2026-11-21, 2026-12-02).
 const X_RATIO = { clip: 3 / 2 }
-const x: View = { width: 540, height: 540 * X_RATIO.clip - BAR_PX - FOOT_PX, scale: 2 }
+const x: View = { width: 540, height: 540 * X_RATIO.clip - PAIR_HEAD.height, scale: 2 }
 // X's phone feed shows a clip about 312 pt wide (an iPhone's 393 pt less the avatar column and margins, estimated, not measured).
 const feedPt = 312
-const titleMinPt = 14
 
 /** A project's clip settings, read from its root. */
 export const CLIP_CONFIG = '.agents/clip.json'
@@ -35,9 +35,7 @@ export const CLIP = {
   pair: { width: 612, height: 530, scale: 3 } as View,
   // The canvas is as tall as its cards, so no empty band sits above or below them, up to 16:9 with the head.
   pairCanvas: { width: 1280, scale: 1.5 },
-  // A title bar on top and a caption footer at the bottom read as two places far apart, and a chat player's controls cover a video's bottom edge, so a pair clip's title and caption share one black head: the title small and gray, the step large and white under it (the owner, 2026-11-25). Sizes in CSS px.
-  // A 26 px caption matched the pages' body text and competed with it (the owner, 2026-11-25), so the head's caption is 20 px.
-  pairHead: { height: 66, stillHeight: 44, stillTitlePx: 16, padPx: 24, titleTop: 10, titlePx: 14, captionTop: 30, captionH: 28, captionPx: 20 },
+  pairHead: PAIR_HEAD,
   // A bug clip for an issue films the window the bug shows in, at 2× pixels, since a fixer watches it on a desktop (the owner, 2026-11-22).
   repro: { width: 760, height: 560, scale: 2 } as View,
   // A bug clip's page fits its cards, up to this bound in CSS px, because its copies stayed small in a page as large as the window with its band (the owner, 2026-11-26).
@@ -74,7 +72,6 @@ export const CLIP = {
   resultLevel: 8,
   captionWords: 6,
   titleWords: 6,
-  titlePx: { min: Math.floor((titleMinPt * x.width) / feedPt), max: 36 },
   heldGapMs: 25,
   heldLagPx: 0.5,
   pressJumpPx: 2,
@@ -92,17 +89,17 @@ export const RULES: { rule: string; check: string }[] = [
   { rule: `The first caption shows within ${CLIP.firstBeatS} s, so the clip opens on the action.`, check: 'reviewTake' },
   { rule: `Each caption stays up at least ${CLIP.beatMinS} s.`, check: 'reviewTake' },
   { rule: `Nothing on screen sits still for more than ${CLIP.stillMaxS} s, or ${CLIP.endHoldS} s at the end. Render cuts the extra still frames on its own, but never takes a caption under ${CLIP.beatMinS} s and never cuts a hold the scene marks with \`read(ms)\`.`, check: 'squeezePlan, renderTake' },
-  { rule: 'A caption is white text on black, so it never reads as page text: in a footer under an X clip, and in the head above any other clip. Keys show as white keycaps in it.', check: 'captionHtml, renderClip' },
+  { rule: 'A caption is white text on black inside the top head, so it never reads as page text or sits behind player controls. Keys show as white keycaps in it.', check: 'captionHtml, renderClip' },
   { rule: `A caption is a short sentence of at most ${CLIP.captionWords} words with no closing period. It starts with a capital, unless it starts with a [Key]. It speaks to a viewer on a Mac in Chrome, in Mac keys, and names no platform or browser (the owner, 2026-11-23). Render fixes the capital and the period on its own.`, check: 'checkCaption, fixCaption' },
   { rule: 'A caption switches on as its action starts and off as the next one starts, with no fade.', check: 'captionOverlay' },
   { rule: `The drawn cursor shrinks toward its tip and fades out over ${CLIP.cursorFadeS} s once it has rested ${CLIP.cursorIdleS} s with no button down, and grows back as it moves, so a scene never moves it off the result. A cursor \`place\` parks stays hidden until it first moves.`, check: 'drawCursor, Clip' },
   { rule: `While a button is down, the drawn cursor stays within ${CLIP.heldLagPx} px of the pointer and never turns back on its own.`, check: 'checkTrail' },
   { rule: `The drawn cursor jumps at most ${CLIP.pressJumpPx} px at a press, and turns back at most ${CLIP.freeFlips} times on free moves.`, check: 'checkTrail' },
   { rule: `While a button is down, the pointer moves every frame, at most ${CLIP.heldGapMs} ms apart at the 90th percentile, so a stroke grows smoothly.`, check: 'checkTrail' },
-  { rule: `A title bar holds a one-word lowercase tag and a lowercase title of at most ${CLIP.titleWords} words, on one line at ${CLIP.titlePx.max} px, shrunk as far as the line needs to fit. Under ${CLIP.titlePx.min} px, a phone shows it under ${titleMinPt} pt, so render suggests a shorter title.`, check: 'checkTitle, renderClip, renderTake' },
+  { rule: `A black head holds a one-word lowercase tag and a lowercase title of at most ${CLIP.titleWords} words on its first line at ${CLIP.pairHead.titlePx} px in gray, shrunk as far as the line needs to fit, and each step's caption in white at ${CLIP.pairHead.captionPx} px under it.`, check: 'checkTitle, renderClip, renderTake' },
   { rule: 'A crop has even sides inside the viewport. Render rounds and clamps it on its own.', check: 'fitCrop' },
   {
-    rule: `A clip films X's shape, a page ${CLIP.x.width} by ${CLIP.x.height} px at ${CLIP.x.scale}× pixels, so with its ${BAR_PX} px title bar and ${FOOT_PX} px caption footer the clip is 2:3, unless it opens with \`{ shape: 'wide' }\` or the nearest \`${CLIP_CONFIG}\` above the scene or the working folder names \`"shape": "wide"\`, which films ${CLIP.wide.width} by ${CLIP.wide.height} px at ${CLIP.wide.scale}× pixels for a desktop chat, under a pair clip's black head with no footer. An X clip's page text shows at ${CLIP.phoneTextPt} pt or more in a phone's feed, which shows a clip about ${CLIP.feedPt} pt wide.`,
+    rule: `A clip films X's shape, a page ${CLIP.x.width} by ${CLIP.x.height} px at ${CLIP.x.scale}× pixels, so with its ${CLIP.pairHead.height} px black head and no footer the clip is 2:3, unless it opens with \`{ shape: 'wide' }\` or the nearest \`${CLIP_CONFIG}\` above the scene or the working folder names \`"shape": "wide"\`, which films ${CLIP.wide.width} by ${CLIP.wide.height} px at ${CLIP.wide.scale}× pixels for a desktop chat under the same black head. An X clip's page text shows at ${CLIP.phoneTextPt} pt or more in a phone's feed, which shows a clip about ${CLIP.feedPt} pt wide.`,
     check: 'openClip, projectShape, reviewTake',
   },
   { rule: 'Render refuses an X-shape or a before-and-after clip without a title bar, so the clip a team chat gets is the one X can post and a before-and-after clip names what it shows.', check: 'checkBar' },
@@ -751,7 +748,7 @@ export function captionWindows(beats: Beat[], duration: number): { from: number;
 }
 
 // A caption cuts on its action the way subtitles cut on speech (the owner's pick, 2026-11-19; "fade the captions" reverses it).
-export function captionOverlay(w: { from: number; to: number }, base: string, img: string, out: string, foot = FOOT_PX, at = { x: '(W-w)/2', y: `H-${foot}+(${foot}-h)/2` }): string {
+export function captionOverlay(w: { from: number; to: number }, base: string, img: string, out: string, at: { x: string; y: string }): string {
   // Each edge sits half a frame early, so a caption switches on at its own frame and not one late.
   const f = (n: number) => (n - 0.5 / CLIP.fps).toFixed(4)
   return `[${base}][${img}]overlay=x=${at.x}:y=${at.y}:enable='gte(t,${f(w.from)})*lt(t,${f(w.to)})'[${out}]`
@@ -784,10 +781,9 @@ export const captionHtml = (text: string) =>
 export type Bar = { tag: string; title: string }
 
 const face = (family: string, weight: number, file: string) => `@font-face{font-family:${family};font-weight:${weight};src:url(data:font/ttf;base64,${readFileSync(file).toString('base64')})}`
-// Cal Sans crowds its words below heading sizes, and X shows the clip at about phone width, so captions use Inter.
-const fontStyle = () => `<style>${face('Cal', 600, `${ASSETS}/CalSans-SemiBold.ttf`)}${face('Inter', 700, `${ASSETS}/Inter-Bold.ttf`)}body{margin:0;background:transparent}</style>`
+const fontStyle = () => `<style>${face('Inter', 700, `${ASSETS}/Inter-Bold.ttf`)}body{margin:0;background:transparent}</style>`
 
-/** A chat clip's black head, with the title on its first line, small and gray; render lays each caption on its second. A still has no caption, so its head holds the title alone, in white. */
+/** Every clip's black head, with the title on its first line, small and gray; render lays each caption on its second. A still has no caption, so its head holds the title alone, in white. */
 const headHtml = (bar: Bar | undefined, width: number, still = false) => {
   const { height, stillHeight, stillTitlePx, padPx, titleTop, titlePx } = CLIP.pairHead
   const line = still
@@ -799,11 +795,8 @@ const headHtml = (bar: Bar | undefined, width: number, still = false) => {
   return `<div id="head" style="width:${width}px;height:${still ? stillHeight : height}px;position:relative;background:${FOOT_BG}">${title}</div>`
 }
 
-const barHtml = (bar: Bar, width: number) =>
-  `<div id="bar" style="width:${width}px;height:${BAR_PX}px;box-sizing:border-box;padding:2px 40px 0;background:#fafafa;border-bottom:1px solid #e5e5e5;font:600 ${CLIP.titlePx.max}px/1.1 Cal;color:#0a0a0a;white-space:nowrap;overflow:hidden;display:flex;align-items:center;gap:0.3em"><span style="flex:none;color:#a3a3a3">${esc(bar.tag)} /</span><span style="flex:none">${esc(bar.title)}</span></div>`
-
-/** Shrinks the page's title bar until its line fits, and returns the size it fits at. */
-const fitTitle = (page: Page, max = CLIP.titlePx.max) =>
+/** Shrinks the head's title until its line fits, and returns the size it fits at. */
+const fitTitle = (page: Page, max = CLIP.pairHead.titlePx) =>
   page.evaluate(async max => {
     await document.fonts.ready
     const el = document.getElementById('bar')!
@@ -815,11 +808,11 @@ const fitTitle = (page: Page, max = CLIP.titlePx.max) =>
 /** An image laid over a rendered clip from frame `from` until frame `to`, at `x` and `y` video px from the page's top left corner, written as ffmpeg overlay expressions, so they may use the image's `w` and `h` and the clip's time `t`. */
 export type Mark = { file: string; x: string; y: string; from: number; to: number }
 
-/** Stacks an optional title bar above the clip and a caption bar below it, or with `head` one black head above it that holds both, lays each mark over the result, and encodes at 60 fps. Bars draw at the clip's `scale`, so they keep their size beside the page. Returns the title's size after it shrank to fit. */
+/** Stacks one black head above the clip that holds its title and captions, lays each mark over the result, and encodes at 60 fps. The head draws at the clip's `scale`, so it keeps its size beside the page. Returns the title's size after it shrank to fit. */
 export async function renderClip(
   clip: string,
   out: string,
-  { bar, captions = [], scale = 1, marks = [], route = false, head = false }: { bar?: Bar; captions?: Beat[]; scale?: number; marks?: Mark[]; route?: boolean; head?: boolean } = {},
+  { bar, captions = [], scale = 1, marks = [], route = false }: { bar?: Bar; captions?: Beat[]; scale?: number; marks?: Mark[]; route?: boolean } = {},
 ): Promise<{ titlePx?: number }> {
   // A bug clip's bar names its browser, route and build, which no title rule fits.
   if (bar && !route) checkTitle(bar.tag, bar.title)
@@ -834,35 +827,26 @@ export async function renderClip(
   const width = pixels / scale
   const dir = mkdtempSync(join(tmpdir(), 'clip-'))
   const windows = captionWindows(captions, duration)
-  const foot = windows.length > 0 && !head
-  const top = (head ? (bar || windows.length ? CLIP.pairHead.height : 0) : bar ? BAR_PX : 0) * scale
+  const top = (bar || windows.length ? CLIP.pairHead.height : 0) * scale
   try {
     const browser = await chromium.launch()
     try {
       const page = await browser.newPage({ deviceScaleFactor: scale })
       const style = fontStyle()
-      if (foot) {
-        await page.setContent(`${style}<div id="foot" style="width:${width}px;height:${FOOT_PX}px;background:${FOOT_BG}"></div>`)
-        await page.locator('#foot').screenshot({ path: join(dir, 'foot.png') })
-      }
       for (const [i, w] of windows.entries()) {
-        await page.setContent(`${style}<div id="keys" style="${caption(head ? CLIP.pairHead.captionPx : 26)}">${captionHtml(w.text)}</div>`)
+        await page.setContent(`${style}<div id="keys" style="${caption(CLIP.pairHead.captionPx)}">${captionHtml(w.text)}</div>`)
         await page.evaluate(() => document.fonts.ready)
         await page.locator('#keys').screenshot({ path: join(dir, `keys-${i}.png`), omitBackground: true })
       }
-      if (head && top) {
+      if (top) {
         await page.setContent(`${style}${headHtml(bar, width)}`)
         if (bar) titlePx = await fitTitle(page, CLIP.pairHead.titlePx)
         await page.locator('#head').screenshot({ path: join(dir, 'bar.png') })
-      } else if (bar) {
-        await page.setContent(`${style}${barHtml(bar, width)}`)
-        titlePx = await fitTitle(page)
-        await page.locator('#bar').screenshot({ path: join(dir, 'bar.png') })
       }
     } finally {
       await browser.close()
     }
-    const layers = [top && join(dir, 'bar.png'), clip, foot && join(dir, 'foot.png')].filter((f): f is string => !!f)
+    const layers = [top && join(dir, 'bar.png'), clip].filter((f): f is string => !!f)
     // Every looped image runs at the page's 60 fps, because one at ffmpeg's default 25 fps adds frames that `-r` then drops or repeats.
     const loop = (f: string) => ['-loop', '1', '-framerate', String(CLIP.fps), '-i', f]
     const inputs = layers.flatMap(f => (f === clip ? ['-i', f] : loop(f)))
@@ -872,7 +856,7 @@ export async function renderClip(
       // With no title, the caption sits in the middle of the head.
       const { padPx, captionTop, captionH, height } = CLIP.pairHead
       const y = bar ? `${captionTop * scale}+(${captionH * scale}-h)/2` : `(${height * scale}-h)/2`
-      graph += `;${captionOverlay(w, `v${i}`, `${layers.length + i}:v`, `v${i + 1}`, FOOT_PX * scale, head ? { x: String(padPx * scale), y } : undefined)}`
+      graph += `;${captionOverlay(w, `v${i}`, `${layers.length + i}:v`, `v${i + 1}`, { x: String(padPx * scale), y })}`
     })
     // A window edge sits half a frame before its frame, so a mark never shows a frame early or late.
     const at = (frame: number) => ((frame - 0.5) / CLIP.fps).toFixed(4)
@@ -882,8 +866,7 @@ export async function renderClip(
       graph += `;[${layers.length + windows.length + j}:v]format=rgba[m${j}];[${from}][m${j}]overlay=x='${m.x}':y='${top}+(${m.y})':eval=frame:enable='between(t,${at(m.from)},${at(m.to)})'[${to}]`
     })
     const last = `v${windows.length + marks.length}`
-    // An odd height pads one row under the footer, so it takes the footer's color.
-    graph += `;[${last}]pad=ceil(iw/2)*2:ceil(ih/2)*2:color=${foot ? FOOT_BG : '#fafafa'},format=yuv420p`
+    graph += `;[${last}]pad=ceil(iw/2)*2:ceil(ih/2)*2:color=#fafafa,format=yuv420p`
     await run(['ffmpeg', '-v', 'error', '-y', ...inputs, '-filter_complex', graph, '-frames:v', String(await frameCount(clip)), '-c:v', 'libx264', '-r', String(CLIP.fps), '-movflags', '+faststart', out])
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -1271,18 +1254,12 @@ async function pageClip(dir: string, endHoldS?: number): Promise<Review & { take
   return { ...review, take, page: { clip, captions } }
 }
 
-const shortTitle = (titlePx: number | undefined) =>
-  titlePx && titlePx < CLIP.titlePx.min ? [`the title bar shrank to ${titlePx} px to fit one line, under the ${CLIP.titlePx.min} px a phone reads at ${titleMinPt} pt; shorten the title`] : []
-
 /** Reviews a take, refuses it on a FAIL, then cuts and renders it, reviews the file, and returns its stills and its signals, which it also writes to signals.json. */
 export async function renderTake(dir: string, out: string, opts: { bar?: Bar } = {}): Promise<Review & { stills: string[]; signals?: Signals }> {
   const { take, page, ...review } = await pageClip(dir)
   if (!page) return { ...review, stills: [] }
-  // A clip for a chat or an issue reads its text in one head on top; only an X clip keeps X's headline and subtitles.
-  const head = !!take.repro || isWide(take)
-  const { titlePx } = await renderClip(page.clip, out, { bar: opts.bar, captions: page.captions, scale: take.view?.scale, route: take.repro, head })
-  if (!take.repro && !head) review.suggests.push(...shortTitle(titlePx))
-  if (head && !take.repro && titlePx && titlePx < CLIP.pairHead.titlePx) review.suggests.push(`the title shrank to ${titlePx} px to fit the head's line; shorten the title`)
+  const { titlePx } = await renderClip(page.clip, out, { bar: opts.bar, captions: page.captions, scale: take.view?.scale, route: take.repro })
+  if (!take.repro && titlePx && titlePx < CLIP.pairHead.titlePx) review.suggests.push(`the title shrank to ${titlePx} px to fit the head's line; shorten the title`)
   review.fails.push(...(await reviewFile(out, take.repro ? CLIP.reproMaxMB : CLIP.maxMB)))
   const signals = await clipSignals(page.clip, take)
   await Bun.write(join(dir, 'signals.json'), JSON.stringify(signals, null, 2))
@@ -1358,14 +1335,14 @@ export async function renderCompare(before: string, after: string, out: string, 
     const copies = SIDES.map((side, i) => place(at.card[side], at.x[i], at.y[i], 0, end))
     if (canvas) {
       captions = aligned.starts.map((f, i) => ({ t: (i ? f : 0) / CLIP.fps, text: texts[i] }))
-      titlePx = (await renderClip(page, out, { bar: opts.bar, captions, scale: outScale, marks: copies, head: true })).titlePx
+      titlePx = (await renderClip(page, out, { bar: opts.bar, captions, scale: outScale, marks: copies })).titlePx
       return await finishCompare(review, out, take, titlePx, captions, after, pages[1].clip)
     }
     // Each part's first caption starts on the part's first frame, so a take's last caption never plays over the next part.
     const part = (b: number[], at: number, first: number) => b.map((f, i) => (i ? f + at : first))
     const starts = [...part(beats[0], 0, 0), ...part(beats[1], frames[0], frames[0]), ...part(aligned.starts, moved, frames[0] + frames[1])]
     captions = starts.map((f, i) => ({ t: f / CLIP.fps, text: texts[i % texts.length] }))
-    titlePx = (await renderClip(page, out, { bar: opts.bar, captions, scale, marks: copies, route: take.repro, head: true })).titlePx
+    titlePx = (await renderClip(page, out, { bar: opts.bar, captions, scale, marks: copies, route: take.repro })).titlePx
 
   } finally {
     rmSync(dir, { recursive: true, force: true })

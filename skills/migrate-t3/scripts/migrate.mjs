@@ -32,7 +32,7 @@ const T3_DEFAULTS = JSON.parse(
 
 export const DEFAULT_PSTACK_MODELS = `# pstack model configuration (Antigravity)
 
-Antigravity (\`gemini-4-neon @high\`) is the default lead across all projects. Native Antigravity subagents (\`invoke_subagent\`) always use \`inherit\`, never \`pro\`, \`flash\`, or \`flash_lite\`. Route UI and visual work to Claude Opus (\`opus @high\`), and simpler or mechanical lanes to \`gemini-4-hydrogen\` (\`@low\` / \`@medium\`).
+Antigravity (\`gemini-4-neon @high\`) is the default lead across all projects. Native Antigravity subagents (\`invoke_subagent\`) always use \`inherit\`, never \`pro\`, \`flash\`, or \`flash_lite\`. Neon \`@high\` leads and judges UI/visual work while delegating UI builds to Claude Opus (\`opus @high\`), and simpler or mechanical lanes run on \`gemini-4-hydrogen\` (\`@low\` / \`@medium\`).
 
 Model and effort tiers: \`gemini-4-hydrogen @low\` for simple doc/changelog/registry/sync updates and small read-only lookups; \`gemini-4-hydrogen @medium\` for larger read-only evidence/research delegates, \`no-comments reviewer\`, \`clip\`, and pure mechanical triage classify/link (\`operator\` runs on Hydrogen or Neon \`@medium\`/\`@low\`, manual rotation; \`video transcripts\` uses \`opus @medium\`); \`gemini-4-neon @high\` for core coding (\`feature\`, \`refactoring\`, \`bug-fix\`, \`perf-issue\`, \`hillclimb\`), all Local CI fixers (never Hydrogen), plans, verdicts, \`triage\` coding/understanding/fix, \`arena cross-judge pool\`, and Opus/Neon \`arena runners\` & \`interrogate reviewers\` (\`opus @high\` for UI/visual); \`xhigh\` for Sol (\`codex:gpt-6.2-sol @xhigh\`, always, with no \`or opus\` fallback) and \`strongest judgment\` only (never Neon \`@xhigh\` elsewhere).
 
@@ -221,10 +221,57 @@ export function convertT3McpServer(entry) {
     return converted;
   }
   const url = typeof entry.url === 'string' ? entry.url : typeof entry.serverUrl === 'string' ? entry.serverUrl : null;
-  if (url && entry.headers && typeof entry.headers === 'object' && Object.keys(entry.headers).length > 0) {
-    return { headers: entry.headers, url };
+  if (url && url.trim().length > 0) {
+    const converted = { url };
+    if (entry.headers && typeof entry.headers === 'object' && Object.keys(entry.headers).length > 0) {
+      converted.headers = entry.headers;
+    }
+    if (isPlainObject(entry.oauth) && typeof entry.oauth.clientId === 'string' && entry.oauth.clientId.trim().length > 0) {
+      converted.oauth = {
+        clientId: entry.oauth.clientId,
+        ...(typeof entry.oauth.clientSecret === 'string' && entry.oauth.clientSecret.length > 0
+          ? { clientSecret: entry.oauth.clientSecret }
+          : {}),
+      };
+    }
+    return converted;
   }
   return null;
+}
+
+export function isValidT3SettingsMcpEntry(entry) {
+  if (!isPlainObject(entry) || !isPlainObject(entry.transport)) return false;
+  const { transport } = entry;
+  if (transport.type === 'stdio') {
+    return typeof transport.command === 'string' && transport.command.trim().length > 0;
+  }
+  if (transport.type === 'http') {
+    return typeof transport.url === 'string' && transport.url.trim().length > 0;
+  }
+  return false;
+}
+
+function summarizeT3McpTarget(name, converted, scope, source) {
+  if (converted.command) {
+    return {
+      args: Array.isArray(converted.args) ? [...converted.args] : [],
+      command: converted.command,
+      envKeys: isPlainObject(converted.env) ? Object.keys(converted.env).sort() : [],
+      name,
+      scope,
+      source,
+      transport: 'stdio',
+    };
+  }
+  return {
+    hasOauth: Boolean(converted.oauth),
+    headerKeys: isPlainObject(converted.headers) ? Object.keys(converted.headers).sort() : [],
+    name,
+    scope,
+    source,
+    transport: 'http',
+    url: converted.url,
+  };
 }
 
 export function convertClaudeMcpServer(entry) {
@@ -262,49 +309,58 @@ function collectClaudeMcpServers(home, platform) {
       : join(home, '.config/Claude/claude_desktop_config.json');
   const desktop = readJson(desktopConfig);
   if (desktop?.mcpServers && typeof desktop.mcpServers === 'object') {
-    sources.push({ label: desktopConfig, servers: desktop.mcpServers });
+    sources.push({ label: 'claude_desktop_config.json', servers: desktop.mcpServers });
   }
   const claudeJson = readJson(join(home, '.claude.json'));
   if (claudeJson?.mcpServers && typeof claudeJson.mcpServers === 'object') {
-    sources.push({ label: join(home, '.claude.json'), servers: claudeJson.mcpServers });
+    sources.push({ label: '~/.claude.json', servers: claudeJson.mcpServers });
   }
   const merged = {};
-  for (const { servers } of sources) {
+  for (const { label, servers } of sources) {
     for (const [name, entry] of Object.entries(servers)) {
       if (name in merged || isPlaywrightMcp(name, entry)) continue;
       const converted = convertClaudeMcpServer(entry);
-      if (converted) merged[name] = converted;
+      if (converted) merged[name] = { entry: converted, source: label };
     }
   }
   return merged;
 }
 
-function splitGlobalMcpServers(claudeServers, existingGeminiServers) {
-  const t3Servers = {};
-  const oauthServers = {};
+function planGlobalMcpServers(claudeServers, existingGeminiServers, effectiveT3Settings) {
+  const existingT3Mcp = isPlainObject(effectiveT3Settings?.mcpServers) ? effectiveT3Settings.mcpServers : {};
+  const validT3Names = new Set(
+    Object.entries(existingT3Mcp)
+      .filter(([, entry]) => isValidT3SettingsMcpEntry(entry))
+      .map(([name]) => name)
+  );
+  const plan = [];
+  const seen = new Set();
   const duplicateGeminiNames = [];
 
-  for (const [name, entry] of Object.entries(claudeServers)) {
+  for (const [name, { entry, source }] of Object.entries(claudeServers)) {
     const t3Entry = convertT3McpServer(entry);
-    if (t3Entry) {
-      const t3Name = normalizeT3McpName(name);
-      if (t3Name && !(t3Name in t3Servers)) t3Servers[t3Name] = t3Entry;
-    } else {
-      oauthServers[name] = entry;
+    const t3Name = normalizeT3McpName(name);
+    if (!t3Entry || !t3Name || seen.has(t3Name)) continue;
+    seen.add(t3Name);
+    if (!validT3Names.has(t3Name)) {
+      plan.push(summarizeT3McpTarget(t3Name, t3Entry, 'global', source));
     }
   }
 
   for (const [name, entry] of Object.entries(existingGeminiServers)) {
     if (isPlaywrightMcp(name, entry)) continue;
     const t3Entry = convertT3McpServer(entry);
-    if (!t3Entry) continue;
     const t3Name = normalizeT3McpName(name);
-    if (!t3Name) continue;
-    if (!(t3Name in t3Servers)) t3Servers[t3Name] = t3Entry;
-    duplicateGeminiNames.push(name);
+    if (!t3Entry || !t3Name) continue;
+    if (validT3Names.has(t3Name)) {
+      duplicateGeminiNames.push(name);
+    } else if (!seen.has(t3Name)) {
+      seen.add(t3Name);
+      plan.push(summarizeT3McpTarget(t3Name, t3Entry, 'global', '~/.gemini/config/mcp_config.json'));
+    }
   }
 
-  return { duplicateGeminiNames, oauthServers, t3Servers };
+  return { duplicateGeminiNames, plan };
 }
 
 function pinnedPstack(cwd) {
@@ -368,18 +424,7 @@ function linkIntoProfile({ apply, dst, label, src, isDir = false }) {
   return { status: 'changed', message: `linked ${label} -> ${src}` };
 }
 
-function hasWorkspacePluginMcp(cwd) {
-  const pluginsDir = join(cwd, '.agents/plugins');
-  if (!existsSync(pluginsDir)) return false;
-  for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
-    if (entry.isDirectory() && existsSync(join(pluginsDir, entry.name, 'mcp_config.json'))) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function applyT3Settings({ apply, changed, home, manual, ok, t3Servers = {}, todo }) {
+function applyT3Settings({ apply, changed, home, manual, ok, todo }) {
   const userdataDir = join(home, '.t3/userdata');
   const settingsPath = join(userdataDir, 'settings.json');
   const clientPath = join(userdataDir, 'client-settings.json');
@@ -393,14 +438,19 @@ function applyT3Settings({ apply, changed, home, manual, ok, t3Servers = {}, tod
   const nextSettings = mergedSettings.next;
   const updatedKeys = [...mergedSettings.updatedKeys];
 
-  const existingT3Mcp = isPlainObject(nextSettings.mcpServers) ? { ...nextSettings.mcpServers } : {};
-  const missingT3McpNames = Object.keys(t3Servers).filter((name) => !(name in existingT3Mcp));
-  if (missingT3McpNames.length > 0) {
-    for (const name of missingT3McpNames) existingT3Mcp[name] = t3Servers[name];
-    nextSettings.mcpServers = existingT3Mcp;
-    updatedKeys.push('mcpServers');
-  } else if (Object.keys(existingT3Mcp).length > 0) {
-    ok.push(`~/.t3/userdata/settings.json has ${Object.keys(existingT3Mcp).length} T3 MCP server(s)`);
+  const existingT3Mcp = isPlainObject(nextSettings.mcpServers) ? nextSettings.mcpServers : {};
+  const malformedT3McpNames = Object.entries(existingT3Mcp)
+    .filter(([, entry]) => !isValidT3SettingsMcpEntry(entry))
+    .map(([name]) => name)
+    .sort();
+  if (malformedT3McpNames.length > 0) {
+    todo.push(
+      `re-register malformed mcpServers entry/entries in ~/.t3/userdata/settings.json via t3_mcp_server_update (${malformedT3McpNames.join(', ')}); T3 expects { enabled, transport: { type, ... } }`
+    );
+  }
+  const validT3McpCount = Object.keys(existingT3Mcp).length - malformedT3McpNames.length;
+  if (validT3McpCount > 0) {
+    ok.push(`~/.t3/userdata/settings.json has ${validT3McpCount} T3 MCP server(s)`);
   }
 
   const existingInstances = isPlainObject(nextSettings.providerInstances) ? nextSettings.providerInstances : null;
@@ -458,9 +508,6 @@ function applyT3Settings({ apply, changed, home, manual, ok, t3Servers = {}, tod
     if (apply) {
       writeJson(settingsPath, nextSettings);
       changed.push(`updated ~/.t3/userdata/settings.json (${updatedKeys.join(', ')})`);
-      if (missingT3McpNames.length > 0) {
-        changed.push(`merged ${missingT3McpNames.length} stdio/header MCP server(s) into T3 settings.json (${missingT3McpNames.join(', ')})`);
-      }
       if (wrongFileTokenIds.length > 0) {
         changed.push(
           `added ${AGY_FILE_TOKEN_ENV}=1 to providerInstances (${wrongFileTokenIds.join(', ')}) which had ${WRONG_AGY_FILE_TOKEN_ENV} without ${AGY_FILE_TOKEN_ENV}`
@@ -473,9 +520,6 @@ function applyT3Settings({ apply, changed, home, manual, ok, t3Servers = {}, tod
       }
     } else {
       todo.push(`apply T3 defaults to ~/.t3/userdata/settings.json (${updatedKeys.join(', ')})`);
-      if (missingT3McpNames.length > 0) {
-        todo.push(`merge ${missingT3McpNames.length} stdio/header MCP server(s) into T3 settings.json (${missingT3McpNames.join(', ')})`);
-      }
       for (const id of missingFileTokenIds) {
         if (wrongFileTokenIds.includes(id)) {
           todo.push(
@@ -509,10 +553,10 @@ function applyT3Settings({ apply, changed, home, manual, ok, t3Servers = {}, tod
 }
 
 function hasConfiguredT3McpServer(settings, name) {
-  if (isPlainObject(settings?.mcpServers) && name in settings.mcpServers) return true;
+  if (isPlainObject(settings?.mcpServers) && isValidT3SettingsMcpEntry(settings.mcpServers[name])) return true;
   if (isPlainObject(settings?.projectSettingsOverrides)) {
     for (const override of Object.values(settings.projectSettingsOverrides)) {
-      if (isPlainObject(override?.mcpServers) && name in override.mcpServers) return true;
+      if (isPlainObject(override?.mcpServers) && isValidT3SettingsMcpEntry(override.mcpServers[name])) return true;
     }
   }
   return false;
@@ -530,6 +574,10 @@ export function runMigration({
   const changed = [];
   const todo = [];
   const manual = [];
+  const mcpPlan = { global: [], project: [] };
+
+  const effectiveT3Settings = applyT3Settings({ apply, changed, home, manual, ok, todo });
+  if (t3Only) return { changed, manual, mcpPlan, ok, todo };
 
   const geminiDir = join(home, '.gemini');
   const geminiConfig = join(geminiDir, 'config');
@@ -537,10 +585,8 @@ export function runMigration({
   const existingMcp = readJson(globalMcpPath) ?? {};
   const existingServers = existingMcp.mcpServers && typeof existingMcp.mcpServers === 'object' ? { ...existingMcp.mcpServers } : {};
   const claudeServers = collectClaudeMcpServers(home, platform);
-  const { duplicateGeminiNames, oauthServers, t3Servers } = splitGlobalMcpServers(claudeServers, existingServers);
-
-  const effectiveT3Settings = applyT3Settings({ apply, changed, home, manual, ok, t3Servers, todo });
-  if (t3Only) return { changed, manual, ok, todo };
+  const { duplicateGeminiNames, plan: globalMcpPlan } = planGlobalMcpServers(claudeServers, existingServers, effectiveT3Settings);
+  mcpPlan.global.push(...globalMcpPlan);
 
   const record = (res) => {
     if (!res) return;
@@ -555,30 +601,31 @@ export function runMigration({
   const globalPluginsDir = join(geminiConfig, 'plugins');
   const globalOauthPath = join(geminiDir, 'antigravity-cli/mcp_oauth_tokens.json');
 
-  const missingOauthServers = Object.keys(oauthServers).filter((name) => !(name in existingServers));
-  if (missingOauthServers.length > 0 || duplicateGeminiNames.length > 0) {
+  if (mcpPlan.global.length > 0) {
+    const names = mcpPlan.global.map((item) => item.name).join(', ');
+    todo.push(
+      `add ${mcpPlan.global.length} global MCP server(s) via t3_mcp_server_update (${names}); pass secrets via request_secret or \${ENV_VAR}, never write settings.json`
+    );
+  } else {
+    ok.push('all global MCP servers are configured in T3 Code');
+  }
+
+  if (duplicateGeminiNames.length > 0) {
     if (apply) {
       for (const name of duplicateGeminiNames) delete existingServers[name];
-      for (const name of missingOauthServers) existingServers[name] = oauthServers[name];
       writeJson(globalMcpPath, { ...existingMcp, mcpServers: existingServers });
-      if (missingOauthServers.length > 0) {
-        changed.push(`merged ${missingOauthServers.length} OAuth MCP server(s) into ~/.gemini/config/mcp_config.json (${missingOauthServers.join(', ')})`);
-      }
-      if (duplicateGeminiNames.length > 0) {
-        changed.push(`removed ${duplicateGeminiNames.length} T3-managed MCP server(s) from ~/.gemini/config/mcp_config.json (${duplicateGeminiNames.join(', ')})`);
-      }
+      changed.push(
+        `removed ${duplicateGeminiNames.length} T3-managed duplicate MCP server(s) from ~/.gemini/config/mcp_config.json (${duplicateGeminiNames.join(', ')})`
+      );
     } else {
-      if (missingOauthServers.length > 0) {
-        todo.push(`merge ${missingOauthServers.length} OAuth MCP server(s) into ~/.gemini/config/mcp_config.json (${missingOauthServers.join(', ')})`);
-      }
-      if (duplicateGeminiNames.length > 0) {
-        todo.push(`remove ${duplicateGeminiNames.length} T3-managed MCP server(s) from ~/.gemini/config/mcp_config.json (${duplicateGeminiNames.join(', ')})`);
-      }
+      todo.push(
+        `remove ${duplicateGeminiNames.length} T3-managed duplicate MCP server(s) from ~/.gemini/config/mcp_config.json (${duplicateGeminiNames.join(', ')})`
+      );
     }
   } else if (Object.keys(existingServers).length > 0) {
-    ok.push(`~/.gemini/config/mcp_config.json has ${Object.keys(existingServers).length} OAuth server(s)`);
+    ok.push(`~/.gemini/config/mcp_config.json has ${Object.keys(existingServers).length} server(s) not yet promoted to T3 Code`);
   } else {
-    ok.push('no global browser-OAuth MCP servers found to merge into ~/.gemini/config/mcp_config.json');
+    ok.push('~/.gemini/config/mcp_config.json has no duplicate T3 MCP servers');
   }
 
   const wantedSkillPaths = ['~/.agents/skills'];
@@ -708,7 +755,8 @@ export function runMigration({
       ok.push('standalone agy CLI not on PATH (optional when using T3 Code bundled Antigravity)');
     }
 
-    const browseBin = existsSync(join(home, '.local/bin/browse')) ? join(home, '.local/bin/browse') : 'browse';
+    const browseLocalBin = join(home, '.local/bin/browse');
+    const browseBin = existsSync(browseLocalBin) ? browseLocalBin : 'browse';
     const browseRun = spawnSync(browseBin, ['status', '--json'], { encoding: 'utf8' });
     if (browseRun.error) {
       todo.push('install OpenCode browse CLI: curl -fsSL https://opencode.ai/browse/install | bash');
@@ -725,6 +773,18 @@ export function runMigration({
         manual.push(
           'Pair OpenCode browse Chrome extension: install https://chromewebstore.google.com/detail/mfnicocicmmlkpjnaffgihfjhdgjkdjg and run `browse pair` until `browse status` shows connected.'
         );
+      }
+      if (!hasConfiguredT3McpServer(effectiveT3Settings, 'browse') && !mcpPlan.global.some((item) => item.name === 'browse')) {
+        mcpPlan.global.push({
+          args: ['mcp'],
+          command: browseBin,
+          envKeys: [],
+          name: 'browse',
+          scope: 'global',
+          source: 'opencode-browse',
+          transport: 'stdio',
+        });
+        todo.push(`register OpenCode browse MCP in T3 Code via t3_mcp_server_update (name: "browse", command: "${browseBin}", args: ["mcp"])`);
       }
     }
 
@@ -767,26 +827,18 @@ export function runMigration({
       const repoMcp = readJson(join(cwd, '.mcp.json'));
       const repoServers = isPlainObject(repoMcp?.mcpServers) ? repoMcp.mcpServers : {};
       const missingRepoT3 = [];
-      const repoOauth = [];
       for (const [name, entry] of Object.entries(repoServers)) {
         if (isPlaywrightMcp(name, entry)) continue;
-        if (convertT3McpServer(entry)) {
-          const t3Name = normalizeT3McpName(name);
-          if (t3Name && !hasConfiguredT3McpServer(effectiveT3Settings, t3Name)) {
-            missingRepoT3.push(t3Name);
-          }
-        } else if (typeof entry?.url === 'string' || typeof entry?.serverUrl === 'string') {
-          repoOauth.push(name);
+        const converted = convertT3McpServer(entry);
+        const t3Name = normalizeT3McpName(name);
+        if (converted && t3Name && !hasConfiguredT3McpServer(effectiveT3Settings, t3Name)) {
+          missingRepoT3.push(t3Name);
+          mcpPlan.project.push(summarizeT3McpTarget(t3Name, converted, 'project', '.mcp.json'));
         }
       }
       if (missingRepoT3.length > 0) {
         todo.push(
-          `add project stdio/header MCP server(s) from .mcp.json via t3_mcp_server_update (${missingRepoT3.join(', ')})`
-        );
-      }
-      if (repoOauth.length > 0 && !existsSync(join(cwd, '.agents/mcp_config.json')) && !hasWorkspacePluginMcp(cwd)) {
-        todo.push(
-          `repo .mcp.json has OAuth MCP server(s) (${repoOauth.join(', ')}) without .agents/plugins/<name>/mcp_config.json (or .agents/mcp_config.json) for Antigravity`
+          `add project MCP server(s) from .mcp.json via t3_mcp_server_update with projectId (${missingRepoT3.join(', ')})`
         );
       }
     }
@@ -811,7 +863,7 @@ export function runMigration({
   manual.push('Quit and reopen T3 Code, then start a fresh Antigravity thread so MCPs, plugins, skills, AGENTS.md, and T3 settings load.');
   manual.push('Sign in to Claude (opus) and Codex in T3 Code so fallback, UI delegation, and multi-family panels work.');
   manual.push(
-    'Complete browser OAuth for remote MCP servers. Put stdio and API-key/header MCPs (global or per-project) in T3 Code via t3_mcp_server_update so Antigravity, Claude, and Codex share them; keep browser-OAuth MCPs in ~/.gemini/config/mcp_config.json (global) or <repo>/.agents/plugins/<name>/{plugin.json,mcp_config.json} (project-only).'
+    'Complete browser OAuth in T3 Code when prompted for remote MCP servers (such as Slack, Linear, Sentry, or Cloudflare); T3 injects them across Antigravity, Claude, and Codex automatically.'
   );
   if (platform === 'darwin') {
     manual.push(
@@ -820,7 +872,7 @@ export function runMigration({
   }
   manual.push('Add issue tracker API keys (such as Linear) in T3 Settings -> Source control & issues if used.');
 
-  return { changed, manual, ok, todo };
+  return { changed, manual, mcpPlan, ok, todo };
 }
 
 function main() {

@@ -3,7 +3,14 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSy
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { convertClaudeMcpServer, convertT3McpServer, DEFAULT_PSTACK_MODELS, normalizeT3McpName, runMigration } from './migrate.mjs';
+import {
+  convertClaudeMcpServer,
+  convertT3McpServer,
+  DEFAULT_PSTACK_MODELS,
+  isValidT3SettingsMcpEntry,
+  normalizeT3McpName,
+  runMigration,
+} from './migrate.mjs';
 
 function makeEnv() {
   const root = mkdtempSync(join(tmpdir(), 'migrate-t3-'));
@@ -123,11 +130,20 @@ test('apply migrates global Claude MCPs (skipping playwright and project-only MC
   assert.ok(auditBefore.todo.some((line) => line.includes('plugins/pstack/agents')));
 
   const applied = runMigration({ apply: true, checkBinaries: false, cwd: repo, home, platform: 'darwin' });
-  assert.deepEqual(applied.todo, []);
-  assert.ok(applied.changed.length >= 7);
+  assert.equal(applied.todo.length, 1);
+  assert.match(applied.todo[0], /t3_mcp_server_update.*linear, nango/u);
+  assert.deepEqual(
+    applied.mcpPlan.global.map((item) => ({ name: item.name, transport: item.transport, url: item.url })),
+    [
+      { name: 'linear', transport: 'http', url: 'https://mcp.linear.app/mcp' },
+      { name: 'nango', transport: 'http', url: 'https://mcp.nango.dev/mcp' },
+    ]
+  );
+  assert.ok(applied.changed.length >= 6);
   assert.equal(existsSync(join(home, '.gemini/config/plugins/pstack/agents')), false);
 
   const t3Settings = JSON.parse(readFileSync(join(home, '.t3/userdata/settings.json'), 'utf8'));
+  assert.equal('mcpServers' in t3Settings, false);
   assert.deepEqual(t3Settings.defaultModelSelection, { instanceId: 'antigravity', model: 'gemini-4-neon' });
   assert.deepEqual(t3Settings.projectSettingsOverrides, { 'local-proj-uuid': { defaultAutoPull: true } });
   assert.equal(
@@ -146,11 +162,7 @@ test('apply migrates global Claude MCPs (skipping playwright and project-only MC
   assert.deepEqual(t3Client.browserProfiles, [{ id: 'chrome-default' }]);
   assert.deepEqual(t3Client.voiceMicrophones, [{ deviceId: 'dev-1', kind: 'device', label: 'My Mic' }]);
 
-  const mcp = JSON.parse(readFileSync(join(home, '.gemini/config/mcp_config.json'), 'utf8'));
-  assert.deepEqual(mcp.mcpServers, {
-    linear: { serverUrl: 'https://mcp.linear.app/mcp' },
-    nango: { serverUrl: 'https://mcp.nango.dev/mcp' },
-  });
+  assert.equal(existsSync(join(home, '.gemini/config/mcp_config.json')), false);
 
   const skills = JSON.parse(readFileSync(join(home, '.gemini/config/skills.json'), 'utf8'));
   assert.deepEqual(
@@ -166,7 +178,6 @@ test('apply migrates global Claude MCPs (skipping playwright and project-only MC
 
   for (const [rel, target] of [
     ['AGENTS.md', join(home, '.gemini/AGENTS.md')],
-    ['config/mcp_config.json', join(home, '.gemini/config/mcp_config.json')],
     ['config/skills.json', join(home, '.gemini/config/skills.json')],
     ['config/pstack-models.md', join(home, '.gemini/config/pstack-models.md')],
     ['config/plugins', join(home, '.gemini/config/plugins')],
@@ -179,7 +190,7 @@ test('apply migrates global Claude MCPs (skipping playwright and project-only MC
 
   const second = runMigration({ apply: true, checkBinaries: false, cwd: repo, home, platform: 'darwin' });
   assert.deepEqual(second.changed, []);
-  assert.deepEqual(second.todo, []);
+  assert.equal(second.todo.length, 1);
 });
 
 test('providerInstances preserves displayName and environment, adds AGY_CLI_FORCE_FILE_TOKEN_STORAGE across all Antigravity instances, and flags AGY_ACP_FORCE_FILE_STORAGE', () => {
@@ -361,7 +372,7 @@ test('apply unions custom favorites and providerModelPreferences without overwri
   assert.deepEqual(second.todo, []);
 });
 
-test('convertT3McpServer and normalizeT3McpName select stdio and header-auth HTTP servers while skipping OAuth HTTP and reserved names', () => {
+test('convertT3McpServer, isValidT3SettingsMcpEntry, and normalizeT3McpName support stdio, header-auth, and OAuth HTTP servers', () => {
   assert.deepEqual(convertT3McpServer({ args: ['mcp'], command: '/usr/local/bin/browse', env: { FOO: '1' } }), {
     args: ['mcp'],
     command: '/usr/local/bin/browse',
@@ -371,8 +382,23 @@ test('convertT3McpServer and normalizeT3McpName select stdio and header-auth HTT
     convertT3McpServer({ headers: { Authorization: 'Bearer ${GITHUB_TOKEN}' }, serverUrl: 'https://api.githubcopilot.com/mcp/' }),
     { headers: { Authorization: 'Bearer ${GITHUB_TOKEN}' }, url: 'https://api.githubcopilot.com/mcp/' }
   );
-  assert.equal(convertT3McpServer({ serverUrl: 'https://mcp.linear.app/mcp' }), null);
-  assert.equal(convertT3McpServer({ type: 'http', url: 'https://mcp.slack.com/mcp' }), null);
+  assert.deepEqual(convertT3McpServer({ serverUrl: 'https://mcp.linear.app/mcp' }), {
+    url: 'https://mcp.linear.app/mcp',
+  });
+  assert.deepEqual(
+    convertT3McpServer({ oauth: { clientId: 'cid', clientSecret: 'sec' }, type: 'http', url: 'https://mcp.google.com/mcp' }),
+    { oauth: { clientId: 'cid', clientSecret: 'sec' }, url: 'https://mcp.google.com/mcp' }
+  );
+
+  assert.equal(
+    isValidT3SettingsMcpEntry({ enabled: true, transport: { args: ['mcp'], command: '/usr/local/bin/browse', env: [], type: 'stdio' } }),
+    true
+  );
+  assert.equal(
+    isValidT3SettingsMcpEntry({ enabled: true, transport: { headers: [], type: 'http', url: 'https://mcp.slack.com/mcp' } }),
+    true
+  );
+  assert.equal(isValidT3SettingsMcpEntry({ args: ['mcp'], command: '/usr/local/bin/browse' }), false);
 
   assert.equal(normalizeT3McpName('My_Server.1'), 'my_server-1');
   assert.equal(normalizeT3McpName('t3-code'), null);
@@ -380,7 +406,7 @@ test('convertT3McpServer and normalizeT3McpName select stdio and header-auth HTT
   assert.equal(normalizeT3McpName('123'), null);
 });
 
-test('apply routes stdio and header-auth MCPs to T3 settings.json, keeps OAuth MCPs in gemini mcp_config.json, deduplicates promoted entries, and checks repo .mcp.json', () => {
+test('apply plans all MCPs for t3_mcp_server_update without writing settings.json, deduplicates promoted gemini entries, flags malformed flat entries, and plans repo .mcp.json', () => {
   const { home, repo } = makeEnv();
 
   mkdirSync(join(home, 'Library/Application Support/Claude'), { recursive: true });
@@ -389,7 +415,7 @@ test('apply routes stdio and header-auth MCPs to T3 settings.json, keeps OAuth M
     JSON.stringify({
       mcpServers: {
         browse: { args: ['mcp'], command: '/Users/test/.local/bin/browse' },
-        github: { headers: { Authorization: 'Bearer ${GITHUB_TOKEN}' }, type: 'http', url: 'https://api.githubcopilot.com/mcp/' },
+        github: { headers: { Authorization: 'Bearer secret-token-value' }, type: 'http', url: 'https://api.githubcopilot.com/mcp/' },
         slack: { type: 'http', url: 'https://mcp.slack.com/mcp' },
       },
     })
@@ -400,8 +426,8 @@ test('apply routes stdio and header-auth MCPs to T3 settings.json, keeps OAuth M
     join(home, '.gemini/config/mcp_config.json'),
     JSON.stringify({
       mcpServers: {
-        browse: { args: ['mcp'], command: '/Users/test/.local/bin/browse' },
         nango: { serverUrl: 'https://mcp.nango.dev/mcp' },
+        slack: { serverUrl: 'https://mcp.slack.com/mcp' },
       },
     })
   );
@@ -411,6 +437,7 @@ test('apply routes stdio and header-auth MCPs to T3 settings.json, keeps OAuth M
     join(home, '.t3/userdata/settings.json'),
     JSON.stringify({
       mcpServers: {
+        browse: { args: ['mcp'], command: '/Users/test/.local/bin/browse' },
         github: {
           enabled: true,
           transport: {
@@ -419,11 +446,22 @@ test('apply routes stdio and header-auth MCPs to T3 settings.json, keeps OAuth M
             url: 'https://api.githubcopilot.com/mcp/',
           },
         },
+        slack: {
+          enabled: true,
+          transport: {
+            headers: [],
+            type: 'http',
+            url: 'https://mcp.slack.com/mcp',
+          },
+        },
       },
       projectSettingsOverrides: {
         'proj-1': {
           mcpServers: {
-            plate: { command: 'npx', args: ['shadcn@latest', 'mcp'] },
+            plate: {
+              enabled: true,
+              transport: { args: ['shadcn@latest', 'mcp'], command: 'npx', env: [], type: 'stdio' },
+            },
           },
         },
       },
@@ -436,7 +474,7 @@ test('apply routes stdio and header-auth MCPs to T3 settings.json, keeps OAuth M
     JSON.stringify({
       mcpServers: {
         Sentry: { type: 'http', url: 'https://mcp.sentry.dev/mcp' },
-        localTool: { args: ['serve'], command: 'local-tool' },
+        localTool: { args: ['serve'], command: 'local-tool', env: { API_KEY: 'super-secret' } },
         plate: { args: ['shadcn@latest', 'mcp'], command: 'npx' },
       },
     })
@@ -445,18 +483,25 @@ test('apply routes stdio and header-auth MCPs to T3 settings.json, keeps OAuth M
   const applied = runMigration({ apply: true, checkBinaries: false, cwd: repo, home, platform: 'darwin' });
 
   const settings = JSON.parse(readFileSync(join(home, '.t3/userdata/settings.json'), 'utf8'));
-  assert.deepEqual(settings.mcpServers.browse, { args: ['mcp'], command: '/Users/test/.local/bin/browse' });
   assert.equal(settings.mcpServers.github.transport.headers[0].valueRedacted, true);
-  assert.equal('slack' in settings.mcpServers, false);
   assert.equal('nango' in settings.mcpServers, false);
+  assert.ok(applied.todo.some((line) => line.includes('malformed mcpServers') && line.includes('browse')));
 
   const geminiMcp = JSON.parse(readFileSync(join(home, '.gemini/config/mcp_config.json'), 'utf8'));
   assert.deepEqual(geminiMcp.mcpServers, {
     nango: { serverUrl: 'https://mcp.nango.dev/mcp' },
-    slack: { serverUrl: 'https://mcp.slack.com/mcp' },
   });
 
-  assert.ok(applied.todo.some((line) => line.includes('t3_mcp_server_update') && line.includes('localtool')));
-  assert.equal(applied.todo.some((line) => line.includes('t3_mcp_server_update') && line.includes('plate')), false);
-  assert.ok(applied.todo.some((line) => line.includes('OAuth MCP server(s) (Sentry)')));
+  assert.deepEqual(
+    applied.mcpPlan.global.map((item) => item.name),
+    ['browse', 'nango']
+  );
+  assert.deepEqual(
+    applied.mcpPlan.project.map((item) => item.name),
+    ['sentry', 'localtool']
+  );
+  assert.equal(JSON.stringify(applied).includes('secret-token-value'), false);
+  assert.equal(JSON.stringify(applied).includes('super-secret'), false);
+  assert.ok(applied.todo.some((line) => line.includes('t3_mcp_server_update with projectId (sentry, localtool)')));
+  assert.equal(applied.todo.some((line) => line.includes('plate')), false);
 });

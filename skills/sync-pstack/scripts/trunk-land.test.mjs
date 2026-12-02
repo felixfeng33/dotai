@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -380,4 +380,45 @@ test('land runs always-generated entry only when sources or paths match changed 
   assert.equal(matched.status, 0, matched.stderr);
   assert.equal(readFileSync(runsFile, 'utf8').trim(), 'run');
   assert.equal(git(remote, 'show', 'next:gen/out.txt'), 'generated');
+});
+
+test('land preserves mtimes of unchanged blobs across rebase and bumps merged files', () => {
+  const { dir, remote, clone, message } = trunk();
+  git(clone, 'config', 'pstack.delivery', 'push');
+  writeFileSync(join(clone, 'shared.txt'), 'line 1\nline 2\nline 3\nline 4\nline 5\n');
+  git(clone, 'add', 'shared.txt');
+  git(clone, 'commit', '--quiet', '-m', 'seed shared');
+  git(clone, 'push', '--quiet', 'origin', 'HEAD:next');
+  git(clone, 'fetch', '--quiet', 'origin');
+
+  // Advance origin/next on an unrelated file and on the top line of shared.txt.
+  const other = join(dir, 'other');
+  git(dir, 'clone', '--quiet', '--branch', 'next', remote, other);
+  writeFileSync(join(other, 'b.txt'), 'moved\n');
+  writeFileSync(join(other, 'shared.txt'), 'line 1 upstream\nline 2\nline 3\nline 4\nline 5\n');
+  git(other, 'commit', '--quiet', '-am', 'advance next');
+  git(other, 'push', '--quiet', 'origin', 'HEAD:next');
+
+  // Edit a nested file (untouched upstream) and the bottom line of shared.txt (3-way merged), both with old mtimes.
+  const oldMs = Date.parse('2026-01-01T00:00:00.000Z');
+  mkdirSync(join(clone, 'nested'), { recursive: true });
+  writeFileSync(join(clone, 'nested/file.txt'), 'local\n');
+  writeFileSync(join(clone, 'shared.txt'), 'line 1\nline 2\nline 3\nline 4\nline 5 local\n');
+  utimesSync(join(clone, 'nested/file.txt'), oldMs / 1000, oldMs / 1000);
+  utimesSync(join(clone, 'shared.txt'), oldMs / 1000, oldMs / 1000);
+
+  const probe = join(dir, 'mtime-probe.mjs');
+  const seen = join(dir, 'mtimes.json');
+  writeFileSync(
+    probe,
+    `import { statSync, writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(seen)}, JSON.stringify({ nested: statSync('nested/file.txt').mtimeMs, shared: statSync('shared.txt').mtimeMs }));\n`
+  );
+
+  const run = helper('land.mjs', clone, ['--message', message(GOOD), '--check', `${JSON.stringify(process.execPath)} ${JSON.stringify(probe)}`]);
+  assert.equal(run.status, 0, run.stderr);
+  const mtimes = JSON.parse(readFileSync(seen, 'utf8'));
+  assert.equal(mtimes.nested, oldMs, 'unchanged blob across rebase should keep its pre-rebase mtime');
+  assert.ok(mtimes.shared > oldMs, '3-way merged file whose blob changed should get a fresh mtime');
+  assert.equal(git(clone, 'status', '--porcelain'), '');
+  assert.equal(statSync(join(clone, 'nested/file.txt')).mtimeMs, oldMs);
 });

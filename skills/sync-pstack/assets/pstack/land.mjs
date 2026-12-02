@@ -1,70 +1,22 @@
 #!/usr/bin/env node
 // Installed by the sync-pstack skill.
 // Usage: node .agents/pstack/land.mjs [--message <file>] [--check <command>]... [--dry]
-// Lands this worktree's task on <branch>, the branch .agents/pstack.json
-// names, as one commit. It commits every change in the worktree, squashes the
-// task's commits into one with the message file's text, rebases it onto the
-// canonical <branch>, runs the config's lintFix on the changed files and each
-// --check, then delivers by this clone's `git config pstack.delivery`: `push`
-// pushes <branch> to origin, and anything else pushes a topic branch to origin
-// and opens a PR into <branch> with gh. In PR mode the canonical repository is
-// the `upstream` remote when the clone has one, so a contributor whose origin
-// is a fork rebases onto upstream and opens the PR there from the fork. The PR
-// body is the changed dated plan's Markdown when the task changes exactly one
-// dated plan, and the commit body otherwise. It then arms GitHub auto-merge on
-// the PR with a merge method <branch>'s rules allow, so the PR merges once its
-// required checks and reviews pass.
-// Without --message it keeps the message of the task's last commit, so a run
-// stopped by a conflict or a failed check reruns as is. With --dry it checks
-// the message, runs each of the config's `landChecks` on the working tree and
-// names every one that fails, then exits without committing. Those checks run
-// without PSTACK_LAND_CHECK, and one that reads commit messages sees only the
-// commits already made. A --dry check stopped at 55 minutes exits 1, not 75.
-// On rebase conflicts confined to `generated` globs, land.mjs takes <branch>'s
-// side, rebuilds them, and continues; failure or out-of-glob writes restore
-// conflicts and stop.
-// land.mjs also runs an `always` entry once rebased unless it already ran, only
-// companion files changed, or its `sources` globs miss every changed path,
-// folding output into both commits. `landChecks` run before each --check.
-// When the config names a `companion` whose git directory `companion.dir` is
-// in the checkout, that repository tracks the files this checkout's git
-// ignores through `companion.list`, and the task's changes there land in push
-// mode, the default there, as a second commit with the same message. Every
-// land rebases the companion onto its origin/<branch> and checks both halves
-// together. A companion file missing from disk stops the land until it is put
-// back, with `companion.restore` when the config names it, or its deletion is
-// staged. The companion commit pushes after the first, with a `Lands-With:`
-// line naming the commit it landed with. Before it pushes one repository, it
-// fetches the other, unless this run just pushed that one, and when the other
-// gained a commit since the rebase, it rebases both halves and checks them
-// again first. A companion push refused because its origin moved rebases both
-// halves, checks them again and pushes again, within the same three retries as
-// the first push; past them, or on any other refusal, it exits 75, and the
-// rerun rebases, checks and pushes it. A checkout whose config names a
-// companion it lacks refuses to land in push mode. A branch cut before
-// `companion.list` existed on <branch> stops with `companion.migrate`.
-// Each commit ends with a `Lead:` line naming the model and effort lead.mjs
-// reads for the agent session running this land, or `unknown`, replacing any
-// such line in the message.
-// A landing takes one core of the machine's core pool the first time it
-// rebuilds or checks, and holds it until it exits. It never waits for it, so
-// the pool only counts the landing's workers against the proofs that queue.
-// Its check runs with PSTACK_LAND_CHECK=1 and outside that share, so a check
-// that reserves cores through proof.mjs enters at once as a landing too, and
-// the pool counts a check that reserves none under the landing. It gives the
-// share back while it waits out a GH006 or a connection or server error and
-// takes it again when it next rebuilds or checks. Each check runs in a process
-// group of its own, and at 55 minutes into the run land.mjs stops that group
-// and exits 75, so a check runner that records each step's pass keeps the
-// steps that finished for the rerun. A check that fails after it ran on a
-// public commit whose companion half reached origin late counts as a move, so
-// land.mjs rebases both halves and checks them again. When a rebase changes the folder
-// land.mjs runs from or .agents/pstack.json, the run goes on in a new process
-// that loads the rebased copy, once per landing, and the 55 minutes count the
-// time both processes took.
+// Squashes the worktree into one commit with a Lead: trailer, rebases onto <branch>
+// (preserving mtimes of unchanged blobs, rebuilding generated conflicts and matching
+// `always` entries, and re-execing once if the rebase updates helpers or pstack.json),
+// runs lintFix, landChecks, and each --check, then delivers per `pstack.delivery`:
+// `push` pushes <branch> to origin; PR mode pushes a topic branch, opens a PR into
+// upstream (or origin) using the single changed dated plan or commit body, and arms
+// GitHub auto-merge. Without --message it keeps HEAD's message. With --dry it validates
+// the message and runs landChecks on the working tree without committing.
+// When `companion.dir` exists, both repos rebase and check together, pushing <branch>
+// first and the companion with `Lands-With: <sha>`; missing companion files block until
+// restored or staged deleted, and concurrent moves retry up to 3 times (exit 75 past
+// retries, transient outages, or the 55m check deadline). Reserves cores via proof.mjs
+// and runs checks in their own process group with PSTACK_LAND_CHECK=1.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { devNull, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -333,12 +285,47 @@ async function lateCompanionHalf() {
   return halves.find(([subject, sha]) => sha && git('log', '-1', '--format=%s', sha).stdout.trim() === subject && git('merge-base', '--is-ancestor', sha, fetched.own).status === 0)?.[1];
 }
 
+const treeBlobs = (run, paths) =>
+  new Map(
+    paths.length === 0
+      ? []
+      : nul(run('ls-tree', '-r', '-z', 'HEAD', '--', ...literal(paths)).stdout).flatMap((entry) => {
+          const tab = entry.indexOf('\t');
+          const [mode, type, sha] = tab < 0 ? [] : entry.slice(0, tab).split(' ');
+          return type === 'blob' && mode !== '120000' ? [[entry.slice(tab + 1), sha]] : [];
+        })
+  );
+
+// Preserve pre-rebase mtimes on unchanged blobs so mtime-based checks do not mark them stale.
+function keepRebaseMtimes(run, onto) {
+  const base = run('merge-base', 'HEAD', onto).stdout.trim();
+  const changed = base ? nul(run('diff', '-z', '--name-only', '--diff-filter=d', base, 'HEAD').stdout) : [];
+  const saved = [...treeBlobs(run, changed)].flatMap(([path, sha]) => {
+    const stat = statSync(path, { throwIfNoEntry: false });
+    return stat?.isFile() ? [[path, sha, stat.atime, stat.mtime]] : [];
+  });
+  return () => {
+    if (saved.length === 0) return;
+    const current = treeBlobs(run, saved.map(([path]) => path));
+    let restored = false;
+    for (const [path, sha, atime, mtime] of saved) {
+      if (current.get(path) !== sha) continue;
+      try {
+        utimesSync(path, atime, mtime);
+        restored = true;
+      } catch {}
+    }
+    if (restored) run('update-index', '-q', '--refresh');
+  };
+}
+
 function rebase(inCompanion = false) {
   const run = inCompanion ? cgit : git;
   const onto = inCompanion ? fetched.theirs : fetched.own;
   const where = inCompanion ? `${pair.dir}'s origin/${branch}` : target;
   if (!inCompanion) rebuilt.clear();
   if (run('merge-base', '--is-ancestor', onto, 'HEAD').status === 0) return;
+  const restoreMtimes = keepRebaseMtimes(run, onto);
   let rebased = run('rebase', '--quiet', onto);
   while (rebased.status !== 0) {
     const paths = unmerged(run);
@@ -362,6 +349,7 @@ function rebase(inCompanion = false) {
     }
     rebased = rebuild(paths, owners);
   }
+  restoreMtimes();
 }
 
 const nul = (text) => text.split('\0').filter(Boolean);

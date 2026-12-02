@@ -124,7 +124,7 @@ test('guard denies edits in main checkout on next/main/detached, allows artifact
     assert.match(decision.permissionDecisionReason, /agents never edit the main checkout/u);
   }
   assert.equal(edit('Write', join(clone, 'docs/plans/x.md'), { from: tree, cwd: tree })?.permissionDecision, 'deny');
-  for (const path of ['docs/plans/artifacts/run/log.txt', join(tree, 'a.txt')]) assert.equal(edit('Write', path), null, path);
+  for (const path of ['docs/plans/artifacts/run/log.txt', '.agents/pstack.local.json', join(tree, 'a.txt')]) assert.equal(edit('Write', path), null, path);
   for (const args of [['switch', '--quiet', 'main'], ['switch', '--quiet', '--detach']]) {
     git(clone, ...args);
     assert.equal(edit('Edit', 'a.txt')?.permissionDecision, 'deny');

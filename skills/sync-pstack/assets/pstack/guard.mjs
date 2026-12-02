@@ -98,8 +98,9 @@ function editDenial(config, file, cwd) {
   const branch = git(main, 'branch', '--show-current');
   if (branch === null || (branch !== '' && ![config.branch, config.protected].includes(branch))) return null;
   const artifacts = config.plans && join(config.plans, 'artifacts') + sep;
-  if (artifacts && rel.startsWith(artifacts)) return null;
-  return `agents never edit the main checkout on ${branch || 'a detached HEAD'}, here ${rel}. Edit in your worktree and land with land.mjs.${artifacts ? ` Only ${artifacts} is writable in the main checkout.` : ''}`;
+  const localConfig = join('.agents', 'pstack.local.json');
+  if ((artifacts && rel.startsWith(artifacts)) || rel === localConfig) return null;
+  return `agents never edit the main checkout on ${branch || 'a detached HEAD'}, here ${rel}. Edit in your worktree and land with land.mjs.${artifacts ? ` Only ${artifacts} and ${localConfig} are writable in the main checkout.` : ` Only ${localConfig} is writable in the main checkout.`}`;
 }
 
 function splitCommands(source) {

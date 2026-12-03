@@ -4,7 +4,8 @@
 // safe, ask or keep. A build output stays, and its dev and cache folders are
 // judged instead.
 //
-//   node scan.mjs [--repo <checkout> | --repos <folder>] [--sessions <file>] [--json] [--no-sizes] [--delete]
+//   node scan.mjs [--repo <checkout> | --repos <folder>] [--sessions <file>] [--json] [--no-sizes] [--delete [--clean-landed-only]]
+//   node scan.mjs --drain [--interval-hours <n>] [--repo <checkout>]
 //   node scan.mjs --brief [--auto] [--repo <checkout>]
 //   node scan.mjs --landed <worktree>
 //   node scan.mjs [--repo <checkout>] --remove <worktree>...
@@ -12,12 +13,15 @@
 // --sessions takes a JSON array of sessions, each with cwd, isRunning, pinned
 // and title. Only a running or pinned session, a running process, or a write
 // in the last day to the worktree or to a session transcript naming it keeps
-// a worktree, and the worktree of an archived session does not wait the day.
+// a worktree, except that an archived session's worktree or a clean, landed
+// worktree (0 uncommitted/unique-ignored changes and 0 unmerged commits) with
+// no active thread or process does not wait the day.
 // A Codex rollout under $CODEX_HOME/sessions/ written in the last day keeps the
 // worktree its chat works in, and one the scan cannot read keeps them all.
 // Worktrees under ~/.t3/worktrees/ stay kept while their T3 thread is running,
-// pinned, unsettled, or unreadable; settled, archived, or orphaned ones follow
-// the normal quiet-time and backup-bundle rules.
+// pinned, unsettled, or unreadable; settled, archived, or orphaned ones that
+// are clean and already landed on origin/HEAD classify safe with 0h quiet TTL,
+// while dirty or unmerged ones stay kept during the quiet window.
 // A write to the worktree is one git records or one to a file it has not
 // committed, other than an ignored file an install or build recreates or, in a
 // pstack project, one outside <plans>/artifacts/. Holding uncommitted changes
@@ -177,17 +181,17 @@ export function processCwds() {
   return cwdProcesses()?.map((each) => each.cwd) ?? null;
 }
 
-// lsof exits 1 with nothing on stderr when no process has the file open.
+// lsof exits 1 with nothing on stderr when no process has any of the files open.
 function held(files) {
-  for (const file of files.filter(existsSync)) {
-    try {
-      execFileSync('lsof', ['-t', file], { stdio: ['ignore', 'ignore', 'pipe'] });
-      return true;
-    } catch (error) {
-      if (error.status !== 1 || String(error.stderr ?? '').trim()) return null;
-    }
+  const existing = files.filter(existsSync);
+  if (existing.length === 0) return false;
+  try {
+    execFileSync('lsof', ['-t', ...existing], { stdio: ['ignore', 'ignore', 'pipe'] });
+    return true;
+  } catch (error) {
+    if (error.status !== 1 || String(error.stderr ?? '').trim()) return null;
+    return false;
   }
-  return false;
 }
 
 function usageVerdict(facts) {
@@ -200,7 +204,6 @@ function usageVerdict(facts) {
   if (facts.session?.state) return ['keep', `session "${facts.session.title}" is ${facts.session.state}`];
   if (facts.codex === null) return ['keep', 'a Codex chat written in the last day could not be read'];
   if (facts.codex > 0) return ['keep', 'a Codex chat worked in it in the last day'];
-  if (!facts.session?.archived && facts.hoursQuiet < 24) return ['keep', 'it or a session transcript naming it changed in the last day'];
   if (!facts.agentMade) return ['ask', 'it sits outside the folders agents make worktrees in'];
   if (facts.nested) return ['ask', `another worktree lives inside it: ${facts.nested}`];
   if (facts.unlinked) return facts.empty ? ['safe', 'git lost its link to it and it holds no files'] : ['ask', 'git lost its link to it, so the scan cannot read the files in it'];
@@ -221,12 +224,37 @@ const ignoredAsk = ({ overflow, unique }) => {
 function cleanupVerdict(facts) {
   if (facts.heldCaches === null) return ['keep', 'lsof could not tell whether a server holds a cache inside it'];
   if (facts.heldCaches > 0) return ['keep', 'a running server holds a cache inside it'];
-  if (!facts.session?.archived && facts.hoursWritten < 24) return ['keep', 'a file it has not committed changed in the last day'];
   if (facts.repos > 0) return ['ask', `${facts.repos} submodules or nested repositories inside it`];
   if (facts.unmerged > 0) return ['ask', UNMERGED];
   if (facts.ignored.overflow) return ['ask', OVERFLOW];
   if (facts.unreached === null) return ['ask', unreachedReason(null)];
-  return ['safe', facts.session?.archived ? 'every session that used it is archived' : 'nothing wrote it or a session transcript naming it for a day'];
+  if (facts.cleanLanded) {
+    if (facts.inT3) {
+      return [
+        'safe',
+        facts.t3?.archived
+          ? 'T3 thread is archived and worktree is clean and landed'
+          : facts.t3?.settled
+            ? 'T3 thread is settled and worktree is clean and landed'
+            : 'no active thread or process and worktree is clean and landed',
+      ];
+    }
+    if (!facts.isLocalCi && !facts.session && facts.hasRemoteBase && facts.hoursQuiet >= 0.5 && facts.hoursWritten >= 0.5) {
+      return ['safe', 'no active session or process and worktree is clean and landed'];
+    }
+  }
+  if (!facts.inT3 && facts.session?.archived) {
+    return ['safe', 'every session that used it is archived'];
+  }
+  if (facts.hoursQuiet < 24) {
+    if (facts.inT3 && !facts.cleanLanded) {
+      if (facts.dirty > 0) return ['keep', 'worktree has uncommitted changes'];
+      if (facts.unmergedAhead !== 0) return ['keep', 'worktree has unmerged commits'];
+    }
+    return ['keep', 'it or a session transcript naming it changed in the last day'];
+  }
+  if (facts.hoursWritten < 24) return ['keep', 'a file it has not committed changed in the last day'];
+  return ['safe', facts.t3?.archived ? 'every session that used it is archived' : 'nothing wrote it or a session transcript naming it for a day'];
 }
 
 function landedVerdict(facts) {
@@ -518,6 +546,57 @@ const agentRoots = (main) =>
 
 const T3_ACTIVE_STATUSES = new Set(['preparing', 'queued', 'running', 'starting', 'waiting']);
 
+function loadT3DbThreads() {
+  const dbPath =
+    process.env.CLEANUP_T3_DB ??
+    join(process.env.T3CODE_HOME ?? join(homedir(), '.t3'), 'userdata', 'statev2.sqlite');
+  if (!existsSync(dbPath)) return null;
+  const sql = `
+SELECT
+  t.thread_id AS threadId,
+  t.title AS title,
+  t.archived_at AS archivedAt,
+  t.deleted_at AS deletedAt,
+  json_extract(t.payload_json, '$.worktreePath') AS worktreePath,
+  json_extract(t.payload_json, '$.settledAt') AS settledAt,
+  json_extract(t.payload_json, '$.settledOverride') AS settledOverride,
+  json_extract(t.payload_json, '$.pinnedAt') AS pinnedAt,
+  (SELECT r.status FROM orchestration_v2_projection_runs r
+   WHERE r.thread_id = t.thread_id
+     AND r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+   ORDER BY r.ordinal DESC LIMIT 1) AS activeRunStatus
+FROM orchestration_v2_projection_threads t
+WHERE json_valid(t.payload_json)
+  AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL;
+`;
+  const res = spawnSync('sqlite3', ['-readonly', '-json', dbPath, sql], {
+    encoding: 'utf8',
+    maxBuffer: 64 << 20,
+    timeout: 15_000,
+  });
+  if (res.status !== 0 || res.error) return { ok: false, reason: 'could not read T3 sqlite state for ~/.t3/worktrees' };
+  const raw = (res.stdout ?? '').trim();
+  if (!raw) return { ok: true, threads: [] };
+  try {
+    const rows = JSON.parse(raw);
+    return {
+      ok: true,
+      threads: rows.map((row) => ({
+        archived: Boolean(row.archivedAt || row.deletedAt),
+        deleted: Boolean(row.deletedAt),
+        pinned: Boolean(row.pinnedAt),
+        settled: Boolean(row.settledAt || row.settledOverride === 'settled'),
+        status: row.activeRunStatus ?? 'completed',
+        threadId: row.threadId,
+        title: row.title,
+        worktreePath: row.worktreePath,
+      })),
+    };
+  } catch {
+    return { ok: false, reason: 'T3 sqlite state returned invalid JSON' };
+  }
+}
+
 function loadT3Threads(main) {
   if (process.env.CLEANUP_T3_THREADS_JSON !== undefined) {
     try {
@@ -527,6 +606,9 @@ function loadT3Threads(main) {
       return { ok: false, reason: 'CLEANUP_T3_THREADS_JSON is not valid JSON' };
     }
   }
+  const db = loadT3DbThreads();
+  if (db && !db.ok) return db;
+
   const localBin = join(homedir(), '.local', 'bin', 't3');
   const bin = existsSync(localBin) ? localBin : 't3';
   const res = spawnSync(bin, ['thread', 'list', '--project', main, '--json'], {
@@ -534,33 +616,69 @@ function loadT3Threads(main) {
     maxBuffer: 32 << 20,
     timeout: 15_000,
   });
-  if (res.status !== 0 || res.error) {
-    return { ok: false, reason: 'could not read T3 thread list for ~/.t3/worktrees' };
+  let cliThreads = null;
+  if (res.status === 0 && !res.error) {
+    try {
+      const parsed = JSON.parse(res.stdout);
+      cliThreads = Array.isArray(parsed) ? parsed : (parsed?.threads ?? []);
+    } catch {
+      cliThreads = null;
+    }
   }
-  try {
-    const parsed = JSON.parse(res.stdout);
-    return { ok: true, threads: Array.isArray(parsed) ? parsed : (parsed?.threads ?? []) };
-  } catch {
-    return { ok: false, reason: 'T3 thread list returned invalid JSON' };
+
+  if (!db) {
+    if (!cliThreads) return { ok: false, reason: 'could not read T3 thread list for ~/.t3/worktrees' };
+    if (cliThreads.length > 0 && !cliThreads.some((thread) => Boolean(thread?.worktreePath))) {
+      return { ok: false, reason: 'T3 thread list omits worktreePath and statev2.sqlite is unavailable' };
+    }
+    return { ok: true, threads: cliThreads };
   }
+
+  const liveById = new Map((cliThreads ?? []).map((thread) => [thread.threadId, thread]));
+  const seenIds = new Set();
+  const merged = db.threads.map((row) => {
+    seenIds.add(row.threadId);
+    const live = liveById.get(row.threadId);
+    if (!live) return row;
+    return {
+      ...row,
+      archived: row.archived || Boolean(live.archived),
+      blockedOnThreadWait: live.blockedOnThreadWait === true,
+      pendingBackgroundTasks: live.pendingBackgroundTasks,
+      pinned: Boolean(live.pinned ?? row.pinned),
+      settled: Boolean(live.settled ?? row.settled),
+      status: live.status ?? row.status,
+      title: live.title ?? row.title,
+    };
+  });
+  for (const live of cliThreads ?? []) {
+    if (!seenIds.has(live.threadId) && live?.worktreePath) merged.push(live);
+  }
+  return { ok: true, threads: merged };
 }
 
 function t3StateFor(path, t3Threads) {
-  if (!t3Threads) return { archived: false, keep: null };
-  if (!t3Threads.ok) return { archived: false, keep: t3Threads.reason };
+  if (!t3Threads) return { archived: false, keep: null, matched: false, settled: false };
+  if (!t3Threads.ok) return { archived: false, keep: t3Threads.reason, matched: false, settled: false };
   const matches = t3Threads.threads.filter((thread) => thread?.worktreePath && within(real(thread.worktreePath), path));
-  if (matches.length === 0) return { archived: false, keep: null };
+  if (matches.length === 0) return { archived: false, keep: null, matched: false, settled: false };
   for (const thread of matches) {
+    if (thread.deleted) continue;
     const title = thread.title ?? thread.threadId ?? 'untitled';
     const live =
       T3_ACTIVE_STATUSES.has(thread.status) ||
       thread.blockedOnThreadWait === true ||
       (Array.isArray(thread.pendingBackgroundTasks) && thread.pendingBackgroundTasks.length > 0);
-    if (live) return { archived: false, keep: `T3 thread "${title}" is ${thread.status ?? 'running'}` };
-    if (thread.pinned) return { archived: false, keep: `T3 thread "${title}" is pinned` };
-    if (!thread.settled && !thread.archived) return { archived: false, keep: `T3 thread "${title}" is unsettled` };
+    if (live) return { archived: false, keep: `T3 thread "${title}" is ${thread.status ?? 'running'}`, matched: true, settled: false };
+    if (thread.pinned) return { archived: false, keep: `T3 thread "${title}" is pinned`, matched: true, settled: false };
+    if (!thread.settled && !thread.archived) return { archived: false, keep: `T3 thread "${title}" is unsettled`, matched: true, settled: false };
   }
-  return { archived: matches.every((thread) => Boolean(thread.archived)), keep: null };
+  return {
+    archived: matches.every((thread) => Boolean(thread.archived || thread.deleted)),
+    keep: null,
+    matched: true,
+    settled: matches.every((thread) => Boolean(thread.settled || thread.archived || thread.deleted)),
+  };
 }
 
 const nestedIn = (path, worktrees) => worktrees.find((other) => other.path !== path && within(other.path, path))?.path ?? null;
@@ -571,11 +689,14 @@ function usageFacts(main, entry, context) {
   const admin = missing ? null : adminDir(path);
   const changed = Math.max(transcriptMtime(path, context.projects), admin ? adminMtime(admin) : newestMtime([path]));
   const inT3 = within(path, t3WorktreesRoot());
-  const t3 = inT3 ? t3StateFor(path, context.t3Threads) : { archived: false, keep: null };
+  const t3 = inT3 ? t3StateFor(path, context.t3Threads) : { archived: false, keep: null, matched: false, settled: false };
   const session = sessionFor(path, context.sessions) ?? (t3.archived ? { archived: true, state: null, title: 'archived T3 thread' } : null);
   return {
+    inT3,
+    isLocalCi: basename(path) === 'local-ci',
     locked: 'locked' in entry ? entry.locked : null,
     missing,
+    t3,
     t3Keep: t3.keep,
     unlinked: unlinked(entry),
     empty: unlinked(entry) && !holdsFiles(path),
@@ -590,8 +711,9 @@ function usageFacts(main, entry, context) {
 }
 
 function heldCaches(path, worktrees) {
-  const caches = findCaches(path, Number.POSITIVE_INFINITY, worktrees).map((cache) => held(cacheLocks(cache)));
-  return caches.includes(null) ? null : caches.filter(Boolean).length;
+  const locks = findCaches(path, Number.POSITIVE_INFINITY, worktrees).flatMap(cacheLocks);
+  const open = held(locks);
+  return open === null ? null : open ? 1 : 0;
 }
 
 // Removing a worktree deletes its HEAD reflog, so a commit made on a detached
@@ -800,16 +922,78 @@ export function classifyRun(facts) {
 
 const runBytes = (path, action, builds) => (action === 'strip' ? builds.reduce((sum, build) => sum + (sizeOf(build) ?? 0), 0) : sizeOf(path));
 
-function cleanupFacts(main, entry, context) {
+function commitsAheadOf(main, entry, baseRef) {
+  if (!baseRef || !entry.HEAD) return null;
+  try {
+    return Number(git(main, ['rev-list', '--count', `${baseRef}..${entry.HEAD}`]));
+  } catch {
+    return null;
+  }
+}
+
+function companionCleanAndLanded(main, path) {
+  const companion = companionOf(main);
+  if (!companion?.dir) return true;
+  const wtComp = join(path, companion.dir);
+  if (!existsSync(wtComp)) return true;
+  const mainComp = join(main, companion.dir);
+  try {
+    const dirty = git(path, [`--git-dir=${wtComp}`, `--work-tree=${path}`, 'status', '--porcelain=v1', '--untracked-files=no']);
+    if (dirty.trim().length > 0) return false;
+    let baseRef = null;
+    try {
+      baseRef = git(main, [`--git-dir=${mainComp}`, 'symbolic-ref', '-q', 'refs/remotes/origin/HEAD']);
+    } catch {
+      const mainRemote = remoteDefault(main);
+      const branchName = mainRemote ? mainRemote.replace(/^refs\/remotes\/origin\//u, '') : null;
+      if (branchName) {
+        try {
+          git(main, [`--git-dir=${mainComp}`, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branchName}`]);
+          baseRef = `refs/remotes/origin/${branchName}`;
+        } catch {}
+      }
+      if (!baseRef) {
+        try {
+          baseRef = git(main, [`--git-dir=${mainComp}`, 'rev-parse', '--verify', '--quiet', 'HEAD']);
+        } catch {
+          return false;
+        }
+      }
+    }
+    const ahead = Number(git(path, [`--git-dir=${wtComp}`, 'rev-list', '--count', `${baseRef}..HEAD`]));
+    return ahead === 0;
+  } catch {
+    return false;
+  }
+}
+
+function cleanupFacts(main, entry, context, usage) {
   const entries = statusEntries(entry.path);
+  const cleanTree = entries.length === 0;
   const ignored = ignoredWork(main, entry.path, { root: runRoot(main), compare: false });
   const written = Math.max(ignored.newest, newestMtime(entries.map((each) => join(entry.path, each.file))));
+  const remoteBase = remoteDefault(main);
+  const baseRef = remoteBase ?? (usage.inT3 && usage.t3?.settled ? 'HEAD' : null);
+  const unmergedAhead = baseRef ? commitsAheadOf(main, entry, baseRef) : null;
+  const repos = nestedRepos(entry.path, entries);
+  const unmerged = entries.filter(isUnmerged).length;
+  const cleanLanded =
+    cleanTree &&
+    repos === 0 &&
+    unmerged === 0 &&
+    !ignored.overflow &&
+    unmergedAhead === 0 &&
+    companionCleanAndLanded(main, entry.path);
   return {
+    cleanLanded,
+    dirty: entries.length,
+    hasRemoteBase: Boolean(remoteBase),
     heldCaches: heldCaches(entry.path, context.worktrees),
     hoursWritten: (context.now - written) / HOUR,
     ignored,
-    repos: nestedRepos(entry.path, entries),
-    unmerged: entries.filter(isUnmerged).length,
+    repos,
+    unmerged,
+    unmergedAhead,
     unreached: unreachedCommits(main, entry),
   };
 }
@@ -827,7 +1011,10 @@ function contentFacts(main, entry, worktrees) {
 
 function judgeWorktree(main, entry, context) {
   const usage = usageFacts(main, entry, context);
-  return usageVerdict(usage) ?? cleanupVerdict({ ...usage, ...cleanupFacts(main, entry, context) });
+  const early = usageVerdict(usage);
+  if (early) return { cleanLanded: false, verdict: early };
+  const cleanup = cleanupFacts(main, entry, context, usage);
+  return { cleanLanded: cleanup.cleanLanded, verdict: cleanupVerdict({ ...usage, ...cleanup }) };
 }
 
 const sizeOf = (path) => {
@@ -849,14 +1036,15 @@ function contextFor(repo, main, sessions, now, { t3Threads: cachedT3, worktrees:
   return { codex: codexCwds(now), cwds: processCwds(), here: [real(repo), real(process.cwd())], now, projects, sessions, t3Threads, worktrees };
 }
 
-export function scan({ repo, sessions = [], sizes = true, now = Date.now() }) {
+export function scan({ repo, sessions = [], sizes = true, now = Date.now(), worktreesOnly = false }) {
   const main = checkoutOf(repo);
   const context = contextFor(repo, main, sessions, now);
   const items = [];
   for (const entry of context.worktrees) {
-    const [verdict, reason] = judgeWorktree(main, entry, context);
-    items.push({ kind: 'worktree', path: entry.path, verdict, reason, bytes: sizes && existsSync(entry.path) ? sizeOf(entry.path) : null, unlinked: unlinked(entry) });
+    const { cleanLanded, verdict: [verdict, reason] } = judgeWorktree(main, entry, context);
+    items.push({ kind: 'worktree', path: entry.path, verdict, reason, cleanLanded, bytes: sizes && existsSync(entry.path) ? sizeOf(entry.path) : null, unlinked: unlinked(entry) });
   }
+  if (worktreesOnly) return { main, items };
   const run = runFolders(main, now);
   for (const path of run.folders) {
     const facts = runFacts(path, context, run);
@@ -968,25 +1156,26 @@ function removeFolder(main, item, { prune = true } = {}) {
 
 const usageNow = (main, entry, context) => usageVerdict(usageFacts(main, entry, { ...context, cwds: processCwds() }));
 
-function rejudgeWorktree(repo, main, sessions, path, cached) {
+function rejudgeWorktree(repo, main, sessions, path, cached, { cleanLandedOnly = false } = {}) {
   const context = contextFor(repo, main, sessions, Date.now(), cached);
   const entry = context.worktrees.find((each) => each.path === path);
   if (!entry) return ['ask', 'git no longer lists it'];
-  const verdict = judgeWorktree(main, entry, context);
+  const { cleanLanded, verdict } = judgeWorktree(main, entry, context);
   if (verdict[0] !== 'safe') return verdict;
+  if (cleanLandedOnly && !cleanLanded) return ['keep', 'worktree is no longer clean and landed'];
   return usageNow(main, entry, context) ?? verdict;
 }
 
-export function deleteSafe({ repo, sessions = [], now = Date.now(), sizes = false }) {
-  const { main, items } = scan({ repo, sessions, sizes: false, now });
-  const expired = dropStaleSaves(main, now);
+export function deleteSafe({ repo, sessions = [], now = Date.now(), sizes = false, cleanLandedOnly = false }) {
+  const { main, items } = scan({ repo, sessions, sizes: false, now, worktreesOnly: cleanLandedOnly });
+  const expired = cleanLandedOnly ? [] : dropStaleSaves(main, now);
   const removed = [];
-  const run = runFolders(main, Date.now());
+  const run = cleanLandedOnly ? null : runFolders(main, Date.now());
   const worktrees = listWorktrees(main);
   const t3Root = t3WorktreesRoot();
   const cachedT3 = worktrees.some((entry) => within(entry.path, t3Root)) ? loadT3Threads(main) : null;
   let removedWorktrees = 0;
-  for (const item of items.filter((each) => each.verdict === 'safe')) {
+  for (const item of items.filter((each) => each.verdict === 'safe' && (!cleanLandedOnly || (each.kind === 'worktree' && each.cleanLanded)))) {
     if (item.kind === 'run') {
       const facts = runFacts(item.path, contextFor(repo, main, sessions, Date.now(), { t3Threads: cachedT3, worktrees }), run);
       const [verdict, reason, action] = classifyRun(facts) ?? ['keep', 'nothing left to remove'];
@@ -1021,7 +1210,10 @@ export function deleteSafe({ repo, sessions = [], now = Date.now(), sizes = fals
     }
     item.bytes = sizes ? sizeOf(item.path) : null;
     const cached = { t3Threads: cachedT3, worktrees };
-    const [verdict, reason] = item.kind === 'cache' ? classifyCache(cacheFacts(item.path, Date.now(), item.inMain)) : rejudgeWorktree(repo, main, sessions, item.path, cached);
+    const [verdict, reason] =
+      item.kind === 'cache'
+        ? classifyCache(cacheFacts(item.path, Date.now(), item.inMain))
+        : rejudgeWorktree(repo, main, sessions, item.path, cached, { cleanLandedOnly });
     if (verdict !== 'safe') {
       Object.assign(item, { verdict, reason: `kept at removal: ${reason}` });
       continue;
@@ -1030,7 +1222,7 @@ export function deleteSafe({ repo, sessions = [], now = Date.now(), sizes = fals
       if (item.kind === 'worktree') {
         const started = Date.now();
         saveWork(main, item, worktrees.find((each) => each.path === item.path));
-        const again = rejudgeWorktree(repo, main, sessions, item.path, cached);
+        const again = rejudgeWorktree(repo, main, sessions, item.path, cached, { cleanLandedOnly });
         const kept = again[0] !== 'safe' ? again : writtenSince(main, item, started) ? ['keep', 'something wrote it while the scan saved it'] : null;
         if (kept) {
           if (item.saved && existsSync(item.path)) {
@@ -1175,11 +1367,29 @@ function startDelete(repo, stamp) {
   closeSync(out);
 }
 
+function startDrain(repo, stamp) {
+  const main = checkoutOf(repo);
+  const out = openSync(stamp, 'a');
+  spawn(process.execPath, [fileURLToPath(import.meta.url), '--delete', '--clean-landed-only', '--repo', main], { cwd: main, detached: true, stdio: ['ignore', out, out] }).unref();
+  closeSync(out);
+}
+
 export function autoCleanup({ repo, now = Date.now(), start = startDelete }) {
   const sheet = join(configDir(), 'pstack-models.md');
   if (existsSync(sheet) && /^auto cleanup:\s*off\s*$/imu.test(readFileSync(sheet, 'utf8'))) return null;
   const stamp = join(git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']), 'cleanup', 'last-run');
   if (now - (statOrNull(stamp)?.mtimeMs ?? 0) < 24 * HOUR) return null;
+  mkdirSync(dirname(stamp), { recursive: true });
+  writeFileSync(stamp, `started ${new Date(now).toISOString()}\n`);
+  start(repo, stamp);
+  return stamp;
+}
+
+export function drainCleanup({ repo, now = Date.now(), intervalHours = 1, start = startDrain }) {
+  const sheet = join(configDir(), 'pstack-models.md');
+  if (existsSync(sheet) && /^auto cleanup:\s*off\s*$/imu.test(readFileSync(sheet, 'utf8'))) return null;
+  const stamp = join(git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']), 'cleanup', 'last-drain');
+  if (now - (statOrNull(stamp)?.mtimeMs ?? 0) < intervalHours * HOUR) return null;
   mkdirSync(dirname(stamp), { recursive: true });
   writeFileSync(stamp, `started ${new Date(now).toISOString()}\n`);
   start(repo, stamp);
@@ -1234,6 +1444,12 @@ function main(argv) {
     }
     return results.every((result) => result.removed) ? 0 : 1;
   }
+  if (argv.includes('--drain')) {
+    const interval = Number(value('--interval-hours'));
+    const stamp = drainCleanup({ repo, intervalHours: Number.isFinite(interval) && interval > 0 ? interval : 1 });
+    if (stamp) console.log(`drain started -> ${stamp}`);
+    return 0;
+  }
   if (argv.includes('--brief')) {
     let isAgy = false;
     if (argv.includes('--hook') && !process.stdin.isTTY) {
@@ -1256,9 +1472,12 @@ function main(argv) {
   }
   const sessionsFile = value('--sessions');
   const sessions = sessionsFile ? JSON.parse(readFileSync(sessionsFile, 'utf8')) : [];
+  const cleanLandedOnly = argv.includes('--clean-landed-only');
   const many = argv.includes('--repos');
   const results = (many ? checkoutsIn(resolve(value('--repos'))) : [repo]).map((each) =>
-    argv.includes('--delete') ? deleteSafe({ repo: each, sessions }) : scan({ repo: each, sessions, sizes: !argv.includes('--no-sizes') })
+    argv.includes('--delete')
+      ? deleteSafe({ repo: each, sessions, cleanLandedOnly })
+      : scan({ repo: each, sessions, sizes: !argv.includes('--no-sizes'), worktreesOnly: cleanLandedOnly })
   );
   if (argv.includes('--json')) console.log(JSON.stringify(many ? results : results[0], null, 2));
   else console.log(results.map((result) => (many ? `## ${result.main}\n${render(result)}` : render(result))).join('\n\n'));

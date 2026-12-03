@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import {
   classifyPrompt,
   cleanUserText,
+  collectCheckTimings,
   collectOwnerPrompts,
   collectRetro,
   extractPromptsFromJsonl,
@@ -35,6 +36,23 @@ why did dispatch run stale code again?
   assert.equal(classifyPrompt('[T3 Code: the agent in T3 thread "mcp:1" sent this message, not the user.] SLOT_FREE'), 'automated');
   assert.equal(classifyPrompt('<t3_code_instructions> truncated prefix'), 'automated');
   assert.equal(classifyPrompt('add a dark mode toggle to settings'), 'request');
+
+  // Truncated unclosed <t3_code_instructions> and <SYSTEM_MESSAGE> wrappers strip cleanly.
+  assert.equal(
+    cleanUserText('<USER_REQUEST>\n/plan <t3_code_instructions>\n## T3 Code interaction mode: Plan\nInvestigate with read-only actions'),
+    ''
+  );
+  assert.equal(
+    cleanUserText('<SYSTEM_MESSAGE>\n[Message] background task finished\n'),
+    ''
+  );
+  // Forwarded assistant hand-back with diffshub commit link is treated as automated, not owner correction.
+  assert.equal(
+    classifyPrompt(
+      'Landing the updated brief now. Fixed it.\n- 📦 [plate-private: chore(ceo): update](https://diffshub.com/udecode/plate-private/commit/870cc097c)'
+    ),
+    'automated'
+  );
 });
 
 test('extractPromptsFromJsonl extracts human prompts across Antigravity, Claude, and Codex formats and respects sinceMs', () => {
@@ -69,17 +87,26 @@ test('extractPromptsFromJsonl extracts human prompts across Antigravity, Claude,
 
   const claude = [
     JSON.stringify({ isMeta: true, message: { content: 'meta' }, timestamp: '2026-12-01T14:00:00Z', type: 'user' }),
+    JSON.stringify({ message: { content: 'why did assistant reply leak?', role: 'assistant' }, timestamp: '2026-12-01T14:15:00Z', type: 'user' }),
+    JSON.stringify({ message: { content: 'why did assistant type leak?', role: 'assistant' }, timestamp: '2026-12-01T14:20:00Z', type: 'assistant' }),
     JSON.stringify({ message: { content: [{ text: 'build a new retro skill', type: 'text' }] }, timestamp: '2026-12-01T14:30:00Z', type: 'user' }),
   ].join('\n');
   const claudeOut = extractPromptsFromJsonl(claude, { runtime: 'claude', sinceMs });
   assert.equal(claudeOut.length, 1);
   assert.equal(claudeOut[0].kind, 'request');
 
-  const codex = JSON.stringify({
-    payload: { message: 'fix duplicate workers again', type: 'user_message' },
-    timestamp: new Date(now).toISOString(),
-    type: 'event_msg',
-  });
+  const codex = [
+    JSON.stringify({
+      payload: { message: 'why did agent message leak?', type: 'agent_message' },
+      timestamp: new Date(now).toISOString(),
+      type: 'event_msg',
+    }),
+    JSON.stringify({
+      payload: { message: 'fix duplicate workers again', type: 'user_message' },
+      timestamp: new Date(now).toISOString(),
+      type: 'event_msg',
+    }),
+  ].join('\n');
   const codexOut = extractPromptsFromJsonl(codex, { runtime: 'codex', sinceMs });
   assert.equal(codexOut.length, 1);
   assert.equal(codexOut[0].kind, 'correction');
@@ -121,29 +148,67 @@ test('collectRetro runs end-to-end on a minimal repo with transcripts, timings, 
     { cwd: repo }
   );
 
-  // Seed check-steps timing log in .git common dir.
+  // Seed check-steps timing log with both stale (>24h) slow runs and recent (<24h) fast runs.
+  const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000).toISOString();
   writeFileSync(
     path.join(repo, '.git/plate-check-steps.jsonl'),
     [
+      JSON.stringify({ at: twoDaysAgo, exit: 1, seconds: 500, step: 'plite-test' }),
       JSON.stringify({ at: new Date().toISOString(), exit: 0, seconds: 12.4, step: 'typecheck' }),
       JSON.stringify({ at: new Date().toISOString(), exit: 1, seconds: 42.1, step: 'browser' }),
     ].join('\n') + '\n'
   );
 
-  // Seed a matching Antigravity transcript under fakeHome.
+  // Seed a matching Antigravity transcript under fakeHome, including:
+  // - a truncated USER_INPUT whose full transcript_full.jsonl holds an automated subagent brief
+  // - a PLANNER_RESPONSE echoed later as USER_INPUT (relayed assistant reply)
   const txDir = path.join(fakeHome, '.gemini/antigravity/brain/conv-1/.system_generated/logs');
   mkdirSync(txDir, { recursive: true });
+  const assistantReply = 'Landing the updated brief now. Yes, baked all of it into the queued brief and landed it without errors.';
   writeFileSync(
     path.join(txDir, 'transcript.jsonl'),
     [
       JSON.stringify({ cwd: repo, type: 'SESSION_INIT' }),
       JSON.stringify({
+        content: assistantReply,
+        created_at: new Date().toISOString(),
+        source: 'MODEL',
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+      }),
+      JSON.stringify({
+        content: `<USER_REQUEST>\n${assistantReply}\n</USER_REQUEST>`,
+        created_at: new Date().toISOString(),
+        source: 'USER_EXPLICIT',
+        step_index: 2,
+        type: 'USER_INPUT',
+      }),
+      JSON.stringify({
+        content: '<USER_REQUEST>\n/plan <t3_code_instructions>\n## Truncated boilerplate',
+        created_at: new Date().toISOString(),
+        source: 'USER_EXPLICIT',
+        step_index: 3,
+        truncated_fields: ['content'],
+        type: 'USER_INPUT',
+      }),
+      JSON.stringify({
         content: '<USER_REQUEST>\nwhy is browser test still failing?\n</USER_REQUEST>',
         created_at: new Date().toISOString(),
         source: 'USER_EXPLICIT',
+        step_index: 4,
         type: 'USER_INPUT',
       }),
     ].join('\n') + '\n'
+  );
+  writeFileSync(
+    path.join(txDir, 'transcript_full.jsonl'),
+    JSON.stringify({
+      content: '<USER_REQUEST>\n/plan <t3_code_instructions>\nrules\n</t3_code_instructions>\n<user_request>\n[T3 Code: the agent sent this]\nAct as the review sub-agent.\n</user_request>\n</USER_REQUEST>',
+      created_at: new Date().toISOString(),
+      source: 'USER_EXPLICIT',
+      step_index: 3,
+      type: 'USER_INPUT',
+    }) + '\n'
   );
 
   const prompts = collectOwnerPrompts(repo, {
@@ -152,6 +217,8 @@ test('collectRetro runs end-to-end on a minimal repo with transcripts, timings, 
   });
   assert.equal(prompts.matchedTranscripts, 1);
   assert.equal(prompts.counts.correction, 1);
+  assert.equal(prompts.counts.request, 0);
+  assert.equal(prompts.recentCorrections[0].text, 'why is browser test still failing?');
 
   const report = collectRetro(repo, {
     days: 3,
@@ -162,9 +229,13 @@ test('collectRetro runs end-to-end on a minimal repo with transcripts, timings, 
   assert.equal(report.git.total, 1);
   assert.equal(report.git.types.feat, 1);
   assert.equal(report.ownerPrompts.counts.correction, 1);
-  assert.equal(report.stepTimings.slowest[0].step, 'browser');
-  assert.equal(report.stepTimings.mostFailing[0].step, 'browser');
+  assert.equal(report.stepTimings.slowest[0].step, 'plite-test');
+  assert.equal(report.stepTimings.last24h.slowest[0].step, 'browser');
+  assert.equal(report.stepTimings.last24h.mostFailing[0].step, 'browser');
+  assert.equal(report.stepTimings.last24h.runs, 2);
+  assert.equal(report.stepTimings.runs, 3);
   assert.equal(report.history.priorRuns, 0);
+  assert.equal(collectCheckTimings(path.join(repo, '.git'), Date.now() - 3 * 86_400_000).last24h.slowest[0].step, 'browser');
 
   // Recording a prior retro run populates deltas and priorCuts on the next run.
   appendRetroHistory(path.join(repo, '.git'), {

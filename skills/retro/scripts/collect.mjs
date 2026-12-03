@@ -25,11 +25,14 @@ const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const CMD_TIMEOUT_MS = 20_000;
 
 const AUTO_PROMPT_RE =
-  /^(?:Run `(?:verdict|triage|hygiene)\b|Run (?:focused )?hygiene\b|Assign unowned census|Act as the implementation sub-agent|Local CI found |Read \/|SLOT_FREE\b|FRICTION \[|Fresh-context rollover|You are a read-only|Process queued or code-drifted|Judge zbot friction|Manual beta:|Delegated task |\[T3 Code:|<t3_code_instructions>)/iu;
+  /^(?:Run `(?:verdict|triage|hygiene)\b|Run (?:focused )?hygiene\b|Assign unowned census|Act as the (?:implementation|review) sub-agent|Local CI found |Read \/|SLOT_FREE\b|FRICTION \[|Fresh-context rollover|You are a read-only|Process queued or code-drifted|Judge zbot friction|Manual beta:|Delegated task |\[T3 Code:|<t3_code_instructions>|<SYSTEM_MESSAGE>)/iu;
 const TRIVIAL_REPLY_RE =
   /^(?:go|ok|y|yes|no|n|sure|continue|proceed|done|thanks|thx|ok go|go all|yes go|looks good|lgtm|(?:ok\s+)?[/$]retro(?:\s+\S+)?)[.!?]*$/iu;
 const CORRECTION_RE =
   /\b(?:again|still|why\b|stop|don'?t|never|wrong|broken|stuck|clean|miss(?:ed)?|fix|ouch|is that true|repeat|repeated|not working|fail(?:ed|ing)?|timeout|stale|duplicate|too slow|bloat|loop|should we|hhf|harsh honest)\b/iu;
+const ASSISTANT_HANDOFF_RE =
+  /📦\s*\[|https:\/\/diffshub\.com\/[^\s)]+\/commit\/[0-9a-f]+/u;
+const HARNESS_PREFIX_ONLY_RE = /^\/(?:plan|default|fast)\s*$/iu;
 
 const runCmd = (cmd, args, { cwd, timeout = CMD_TIMEOUT_MS } = {}) => {
   const res = spawnSync(cmd, args, { cwd, encoding: 'utf-8', maxBuffer: 16 << 20, timeout });
@@ -47,34 +50,103 @@ const parseJsonSafe = (text, fallback = null) => {
 
 export function cleanUserText(raw) {
   if (typeof raw !== 'string') return '';
+  const hadHarness = /<(?:t3_code_instructions|SYSTEM_MESSAGE)\b/u.test(raw);
   const lower = raw.match(/<user_request>([\s\S]*?)<\/user_request>/u);
   const upper = raw.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/u);
-  const text = lower ? lower[1] : upper ? upper[1] : raw;
-  return text
-    .replace(/<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>/gu, '')
-    .replace(/<t3_context[^>]*>[\s\S]*?<\/t3_context>/gu, '')
-    .replace(/<runtime_info>[\s\S]*?<\/runtime_info>/gu, '')
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gu, '')
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gu, '')
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gu, '')
-    .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gu, '')
+  let text = lower ? lower[1] : upper ? upper[1] : raw;
+  text = text
+    .replace(/<t3_code_instructions>[\s\S]*?(?:<\/t3_code_instructions>|$)/gu, '')
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?(?:<\/SYSTEM_MESSAGE>|$)/gu, '')
+    .replace(/<t3_context[^>]*>[\s\S]*?(?:<\/t3_context>|$)/gu, '')
+    .replace(/<runtime_info>[\s\S]*?(?:<\/runtime_info>|$)/gu, '')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?(?:<\/ADDITIONAL_METADATA>|$)/gu, '')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?(?:<\/USER_SETTINGS_CHANGE>|$)/gu, '')
+    .replace(/<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/gu, '')
+    .replace(/<CONTEXT_SUMMARY>[\s\S]*?(?:<\/CONTEXT_SUMMARY>|$)/gu, '')
+    .replace(/<\/?(?:USER_REQUEST|user_request)>/gu, '')
     .replace(/\s+/gu, ' ')
     .trim();
+  if (hadHarness && HARNESS_PREFIX_ONLY_RE.test(text)) return '';
+  return text;
 }
 
 export function classifyPrompt(text) {
   if (!text) return 'empty';
   if (AUTO_PROMPT_RE.test(text)) return 'automated';
+  if (ASSISTANT_HANDOFF_RE.test(text)) return 'automated';
   if (TRIVIAL_REPLY_RE.test(text)) return 'approval';
   if (CORRECTION_RE.test(text)) return 'correction';
   return 'request';
 }
 
+function loadFullUserContents(sourceFile, neededSteps) {
+  const map = new Map();
+  if (!sourceFile || neededSteps.size === 0) return map;
+  const fullPath = path.join(path.dirname(sourceFile), 'transcript_full.jsonl');
+  if (!existsSync(fullPath)) return map;
+  let fullText;
+  try {
+    const st = statSync(fullPath);
+    if (!st.isFile() || st.size > MAX_FILE_BYTES * 4) return map;
+    fullText = readFileSync(fullPath, 'utf-8');
+  } catch {
+    return map;
+  }
+  for (const line of fullText.split('\n')) {
+    if (!line || !line.includes('"USER_INPUT"')) continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (neededSteps.has(row.step_index) && typeof row.content === 'string') {
+      map.set(row.step_index, row.content);
+    }
+  }
+  return map;
+}
+
+function collectAssistantPrefixes(text, runtime, prefixes) {
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    if (runtime === 'antigravity' && !line.includes('"PLANNER_RESPONSE"')) continue;
+    if (runtime === 'claude' && !line.includes('"type":"assistant"')) continue;
+    if (runtime === 'codex' && !line.includes('"agent_message"')) continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    let raw = '';
+    if (runtime === 'antigravity' && row.type === 'PLANNER_RESPONSE') {
+      raw = typeof row.content === 'string' ? row.content : '';
+    } else if (runtime === 'claude' && row.type === 'assistant') {
+      const content = row.message?.content ?? row.content;
+      raw =
+        typeof content === 'string'
+          ? content
+          : Array.isArray(content)
+            ? content
+                .filter((p) => p?.type === 'text' && typeof p.text === 'string')
+                .map((p) => p.text)
+                .join('\n')
+            : '';
+    } else if (runtime === 'codex' && row.type === 'event_msg' && row.payload?.type === 'agent_message') {
+      raw = String(row.payload.message ?? '');
+    }
+    const normalized = raw.replace(/\s+/gu, ' ').trim();
+    if (normalized.length >= 50) prefixes.add(normalized.slice(0, 60));
+  }
+}
+
 export function extractPromptsFromJsonl(
   text,
-  { runtime, sinceMs, sourceFile } = {}
+  { assistantPrefixes = null, runtime, sinceMs, sourceFile } = {}
 ) {
-  const out = [];
+  const candidates = [];
+  const truncatedSteps = new Set();
   for (const line of text.split('\n')) {
     if (!line) continue;
     if (runtime === 'antigravity' && !line.includes('"USER_INPUT"')) continue;
@@ -90,11 +162,34 @@ export function extractPromptsFromJsonl(
     let raw = '';
     let ts = Number.NaN;
     if (runtime === 'antigravity') {
-      if (row.type !== 'USER_INPUT' || row.source !== 'USER_EXPLICIT') continue;
+      if (
+        row.type !== 'USER_INPUT' ||
+        row.source !== 'USER_EXPLICIT' ||
+        row.role === 'assistant' ||
+        row.role === 'model' ||
+        row.role === 'system'
+      ) {
+        continue;
+      }
       raw = typeof row.content === 'string' ? row.content : '';
       ts = Date.parse(row.created_at ?? '');
+      if (
+        Array.isArray(row.truncated_fields) &&
+        row.truncated_fields.includes('content') &&
+        Number.isInteger(row.step_index)
+      ) {
+        truncatedSteps.add(row.step_index);
+      }
     } else if (runtime === 'claude') {
-      if (row.type !== 'user' || row.isMeta || row.isCompactSummary) continue;
+      if (
+        row.type !== 'user' ||
+        row.role === 'assistant' ||
+        row.message?.role === 'assistant' ||
+        row.isMeta ||
+        row.isCompactSummary
+      ) {
+        continue;
+      }
       const content = row.message?.content ?? row.content;
       raw =
         typeof content === 'string'
@@ -107,7 +202,11 @@ export function extractPromptsFromJsonl(
             : '';
       ts = Date.parse(row.timestamp ?? '');
     } else if (runtime === 'codex') {
-      if (row.type !== 'event_msg' || row.payload?.type !== 'user_message') {
+      if (
+        row.type !== 'event_msg' ||
+        row.payload?.type !== 'user_message' ||
+        row.payload?.role === 'assistant'
+      ) {
         continue;
       }
       raw = String(row.payload.message ?? '');
@@ -117,11 +216,21 @@ export function extractPromptsFromJsonl(
     if (Number.isFinite(sinceMs) && Number.isFinite(ts) && ts < sinceMs) {
       continue;
     }
+    candidates.push({ raw, stepIndex: row.step_index, ts });
+  }
+
+  const fullByStep = runtime === 'antigravity' ? loadFullUserContents(sourceFile, truncatedSteps) : new Map();
+  const out = [];
+  for (const candidate of candidates) {
+    const raw = fullByStep.get(candidate.stepIndex) ?? candidate.raw;
     const cleaned = cleanUserText(raw);
+    if (assistantPrefixes && cleaned.length >= 50 && assistantPrefixes.has(cleaned.slice(0, 60))) {
+      continue;
+    }
     const kind = classifyPrompt(cleaned);
     if (kind === 'empty' || kind === 'automated') continue;
     out.push({
-      at: Number.isFinite(ts) ? new Date(ts).toISOString() : null,
+      at: Number.isFinite(candidate.ts) ? new Date(candidate.ts).toISOString() : null,
       kind,
       runtime,
       source: sourceFile ? path.basename(path.dirname(sourceFile)) : runtime,
@@ -195,7 +304,8 @@ export function collectOwnerPrompts(targetRoot, { home = homedir(), sinceMs } = 
   const matcher = new RegExp(`(?:[/-]${esc})(?:[/\\\\"'\\s,.:;)]|$)`, 'u');
   const transcripts = listRecentTranscripts(home, sinceMs);
   const all = [];
-  let matchedTranscripts = 0;
+  const matched = [];
+  const assistantPrefixes = new Set();
 
   for (const { file, runtime } of transcripts) {
     let text;
@@ -205,8 +315,19 @@ export function collectOwnerPrompts(targetRoot, { home = homedir(), sinceMs } = 
       continue;
     }
     if (!matcher.test(file) && !matcher.test(text.slice(0, 12_000))) continue;
-    matchedTranscripts += 1;
-    all.push(...extractPromptsFromJsonl(text, { runtime, sinceMs, sourceFile: file }));
+    matched.push({ file, runtime, text });
+    collectAssistantPrefixes(text, runtime, assistantPrefixes);
+  }
+
+  for (const { file, runtime, text } of matched) {
+    all.push(
+      ...extractPromptsFromJsonl(text, {
+        assistantPrefixes,
+        runtime,
+        sinceMs,
+        sourceFile: file,
+      })
+    );
   }
 
   all.sort((a, b) => (b.at ?? '').localeCompare(a.at ?? ''));
@@ -214,7 +335,7 @@ export function collectOwnerPrompts(targetRoot, { home = homedir(), sinceMs } = 
   for (const entry of all) counts[entry.kind] = (counts[entry.kind] ?? 0) + 1;
   return {
     counts,
-    matchedTranscripts,
+    matchedTranscripts: matched.length,
     recentCorrections: all.filter((e) => e.kind === 'correction').slice(0, MAX_PROMPTS),
     recentRequests: all.filter((e) => e.kind === 'request').slice(0, 20),
   };
@@ -265,10 +386,42 @@ function collectGitYield(repoRoot, days) {
   };
 }
 
-function collectCheckTimings(commonDir, sinceMs) {
+function recordStepTiming(byStep, row) {
+  const step = row.step ?? 'unknown';
+  const cur = byStep.get(step) ?? { fails: 0, maxSec: 0, runs: 0, totalSec: 0 };
+  const sec = Number(row.seconds ?? 0) || 0;
+  cur.runs += 1;
+  cur.totalSec += sec;
+  if (sec > cur.maxSec) cur.maxSec = sec;
+  if (Number(row.exit ?? 0) !== 0) cur.fails += 1;
+  byStep.set(step, cur);
+}
+
+function summarizeStepTimings(byStep) {
+  let runs = 0;
+  const rows = [...byStep.entries()].map(([step, s]) => {
+    runs += s.runs;
+    return {
+      avgSec: Math.round((s.totalSec / s.runs) * 10) / 10,
+      fails: s.fails,
+      maxSec: Math.round(s.maxSec * 10) / 10,
+      runs: s.runs,
+      step,
+    };
+  });
+  return {
+    mostFailing: rows.filter((r) => r.fails > 0).sort((a, b) => b.fails - a.fails).slice(0, 8),
+    runs,
+    slowest: [...rows].sort((a, b) => b.avgSec - a.avgSec).slice(0, 8),
+  };
+}
+
+export function collectCheckTimings(commonDir, sinceMs, now = Date.now()) {
   const file = path.join(commonDir, 'plate-check-steps.jsonl');
   if (!existsSync(file)) return null;
+  const since24h = now - 86_400_000;
   const byStep = new Map();
+  const byStep24h = new Map();
   for (const line of readFileSync(file, 'utf-8').split('\n')) {
     if (!line.trim()) continue;
     let row;
@@ -279,25 +432,17 @@ function collectCheckTimings(commonDir, sinceMs) {
     }
     const ts = Date.parse(row.at ?? '');
     if (Number.isFinite(ts) && ts < sinceMs) continue;
-    const step = row.step ?? 'unknown';
-    const cur = byStep.get(step) ?? { fails: 0, maxSec: 0, runs: 0, totalSec: 0 };
-    const sec = Number(row.seconds ?? 0) || 0;
-    cur.runs += 1;
-    cur.totalSec += sec;
-    if (sec > cur.maxSec) cur.maxSec = sec;
-    if (Number(row.exit ?? 0) !== 0) cur.fails += 1;
-    byStep.set(step, cur);
+    recordStepTiming(byStep, row);
+    if (Number.isFinite(ts) && ts >= since24h) {
+      recordStepTiming(byStep24h, row);
+    }
   }
-  const rows = [...byStep.entries()].map(([step, s]) => ({
-    avgSec: Math.round((s.totalSec / s.runs) * 10) / 10,
-    fails: s.fails,
-    maxSec: Math.round(s.maxSec * 10) / 10,
-    runs: s.runs,
-    step,
-  }));
+  const full = summarizeStepTimings(byStep);
   return {
-    mostFailing: rows.filter((r) => r.fails > 0).sort((a, b) => b.fails - a.fails).slice(0, 8),
-    slowest: [...rows].sort((a, b) => b.avgSec - a.avgSec).slice(0, 8),
+    last24h: summarizeStepTimings(byStep24h),
+    mostFailing: full.mostFailing,
+    runs: full.runs,
+    slowest: full.slowest,
   };
 }
 

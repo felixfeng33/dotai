@@ -63,6 +63,8 @@ export const CLIP = {
   // The cursor fades once the hand rests, the way Screen Studio hides it, so no scene moves it off the result and no cut makes it jump (the owner, 2026-11-20).
   cursorIdleS: 0.5,
   cursorFadeS: 0.15,
+  // Clicking a dropdown or menu option too fast makes it hard to tell what was picked; pause on the hovered option before pressing without slowing cursor speed (felixfeng33, 2026-12-03).
+  optionHoldMs: 450,
   // A before-and-after clip ends holding both results, so the reader compares them (the owner, 2026-11-20). Each take's own end hold counts toward it.
   compareHoldS: 1.2,
   comparePadPx: 16,
@@ -95,6 +97,7 @@ export const RULES: { rule: string; check: string }[] = [
   { rule: `Clips default to single-language English captions; pass an optional second line to \`beat(text, sub)\` for opt-in bilingual captions, expanding the black head to ${CLIP.pairHead.bilingualHeight} px with the secondary line at ${CLIP.pairHead.subPx} px in gray below the primary caption.`, check: 'checkSubCaption, fixSubCaption, renderClip' },
   { rule: 'A caption switches on as its action starts and off as the next one starts, with no fade.', check: 'captionOverlay' },
   { rule: `The drawn cursor shrinks toward its tip and fades out over ${CLIP.cursorFadeS} s once it has rested ${CLIP.cursorIdleS} s with no button down, and grows back as it moves, so a scene never moves it off the result. A cursor \`place\` parks stays hidden until it first moves.`, check: 'drawCursor, Clip' },
+  { rule: `Clicking a dropdown or menu option holds on the hovered option for ${CLIP.optionHoldMs} ms inside \`read()\` before pressing, so viewers can see which option was picked before the menu closes.`, check: 'Clip' },
   { rule: `While a button is down, the drawn cursor stays within ${CLIP.heldLagPx} px of the pointer and never turns back on its own.`, check: 'checkTrail' },
   { rule: `The drawn cursor jumps at most ${CLIP.pressJumpPx} px at a press, and turns back at most ${CLIP.freeFlips} times on free moves.`, check: 'checkTrail' },
   { rule: `While a button is down, the pointer moves every frame, at most ${CLIP.heldGapMs} ms apart at the 90th percentile, so a stroke grows smoothly.`, check: 'checkTrail' },
@@ -213,6 +216,19 @@ export const minimumJerk = (p: number) => p * p * p * (10 + p * (-15 + 6 * p))
 export const stroke = (p: number) => (0.4 * p + (0.6 * (1 - Math.cos(Math.PI * p))) / Math.PI) / (0.4 + 1.2 / Math.PI)
 const fitts = (d: number) => 180 + 110 * Math.log2(d / 30 + 1)
 
+const OPTION_SELECTOR = '[role="option"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]'
+const MENU_CONTAINER_SELECTOR = '[role="menu"], [role="listbox"]'
+
+export async function isDropdownOption(target: Locator): Promise<boolean> {
+  return target
+    .evaluate(
+      (el, [optionSelector, menuSelector]) =>
+        el.tagName === 'OPTION' || Boolean(el.closest(optionSelector) || el.closest(menuSelector)),
+      [OPTION_SELECTOR, MENU_CONTAINER_SELECTOR] as const,
+    )
+    .catch(() => false)
+}
+
 export class Clip {
   pos = { x: 0, y: 0 }
   readonly captions: Beat[] = []
@@ -267,7 +283,7 @@ export class Clip {
   async read(ms: number) {
     const from = (Date.now() - this.t0 - this.startMs) / 1000
     await this.wait(ms)
-    this.holds.push([from, from + ms / 1000])
+    if (this.t0 > 0) this.holds.push([from, from + ms / 1000])
   }
 
   async down(clickCount = 1) {
@@ -317,8 +333,8 @@ export class Clip {
   }
 
   /** A click where the pointer is, after the short rest a hand takes on its target. */
-  async press() {
-    await this.wait(140)
+  async press(waitMs = 140) {
+    if (waitMs > 0) await this.wait(waitMs)
     await this.down()
     await this.wait(70)
     await this.up()
@@ -332,13 +348,19 @@ export class Clip {
     await this.up(2)
   }
 
-  /** Glides to the middle of a control and clicks it. */
-  async click(target: Locator) {
+  /** Glides to the middle of a control and clicks it. Dropdown and menu options hold hovered inside `read()` before pressing. */
+  async click(target: Locator, { holdMs }: { holdMs?: number } = {}) {
     await target.scrollIntoViewIfNeeded()
     const box = await target.boundingBox()
     if (!box) throw new Error(`${target} is not on the page`)
+    const pauseMs = holdMs ?? ((await isDropdownOption(target)) ? CLIP.optionHoldMs : 0)
     await this.glide(box.x + box.width / 2, box.y + box.height / 2)
-    await this.press()
+    if (pauseMs > 0) {
+      await this.read(pauseMs)
+      await this.press(0)
+    } else {
+      await this.press()
+    }
   }
 
   async drag(from: readonly [number, number], to: readonly [number, number], ms = 480) {

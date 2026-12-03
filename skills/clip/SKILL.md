@@ -79,6 +79,7 @@ Owner's latest word wins. Edit the source repo (`scripts/clip.ts`) with the date
 - Clips default to single-language English captions; pass an optional second line to `beat(text, sub)` for opt-in bilingual captions, expanding the black head to 88 px with the secondary line at 14 px in gray below the primary caption. (`checkSubCaption`, `fixSubCaption`, `renderClip` in `scripts/clip.ts`)
 - A caption switches on as its action starts and off as the next one starts, with no fade. (`captionOverlay` in `scripts/clip.ts`)
 - The drawn cursor shrinks toward its tip and fades out over 0.15 s once it has rested 0.5 s with no button down, and grows back as it moves, so a scene never moves it off the result. A cursor `place` parks stays hidden until it first moves. (`drawCursor`, `Clip` in `scripts/clip.ts`)
+- Clicking a dropdown or menu option holds on the hovered option for 450 ms inside `read()` before pressing, so viewers can see which option was picked before the menu closes. (`Clip` in `scripts/clip.ts`)
 - While a button is down, the drawn cursor stays within 0.5 px of the pointer and never turns back on its own. (`checkTrail` in `scripts/clip.ts`)
 - The drawn cursor jumps at most 2 px at a press, and turns back at most 3 times on free moves. (`checkTrail` in `scripts/clip.ts`)
 - While a button is down, the pointer moves every frame, at most 25 ms apart at the 90th percentile, so a stroke grows smoothly. (`checkTrail` in `scripts/clip.ts`)

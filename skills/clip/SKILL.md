@@ -78,7 +78,7 @@ Owner's latest word wins. Edit the source repo (`scripts/clip.ts`) with the date
 - A caption is a short sentence of at most 6 words with no closing period. It starts with a capital, unless it starts with a [Key]. It speaks to a viewer on a Mac in Chrome, in Mac keys, and names no platform or browser (the owner, 2026-11-23). Render fixes the capital and the period on its own. (`checkCaption`, `fixCaption` in `scripts/clip.ts`)
 - A caption switches on as its action starts and off as the next one starts, with no fade. (`captionOverlay` in `scripts/clip.ts`)
 - The drawn cursor shrinks toward its tip and fades out over 0.15 s once it has rested 0.5 s with no button down, and grows back as it moves, so a scene never moves it off the result. A cursor `place` parks stays hidden until it first moves. (`drawCursor`, `Clip` in `scripts/clip.ts`)
-- Clicking a dropdown or menu option glides 1.35× slower and holds on the hovered option for 450 ms inside `read()`, so viewers can see which option was picked before the menu closes. (`Clip` in `scripts/clip.ts`)
+- Clicking a dropdown or menu option holds on the hovered option for 450 ms inside `read()` before pressing, so viewers can see which option was picked before the menu closes. (`Clip` in `scripts/clip.ts`)
 - While a button is down, the drawn cursor stays within 0.5 px of the pointer and never turns back on its own. (`checkTrail` in `scripts/clip.ts`)
 - The drawn cursor jumps at most 2 px at a press, and turns back at most 3 times on free moves. (`checkTrail` in `scripts/clip.ts`)
 - While a button is down, the pointer moves every frame, at most 25 ms apart at the 90th percentile, so a stroke grows smoothly. (`checkTrail` in `scripts/clip.ts`)

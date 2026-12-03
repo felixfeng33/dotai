@@ -829,6 +829,10 @@ if (mode === 'push') {
     landing.own = false;
   }
   if (landing.theirs) await pushCompanion(lead, pushesPublic);
+  const scanScript = join(dirname(common), '.agents', 'skills', 'cleanup', 'scripts', 'scan.mjs');
+  if (existsSync(scanScript)) {
+    try { spawn(process.execPath, [scanScript, '--drain', '--repo', dirname(common)], { cwd: dirname(common), detached: true, stdio: 'ignore' }).unref(); } catch {}
+  }
 } else {
   const slug = message.subject.toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-|-$/gu, '').slice(0, 50);
   const topic = current && current !== branch ? current : `land/${slug}`;

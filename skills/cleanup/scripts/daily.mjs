@@ -2,7 +2,8 @@
 // Runs /cleanup all without a Claude session, for a launchd job.
 //
 //   node daily.mjs run [--folder <dir>]      removes the safe set in every checkout of the folder, ~/git by default
-//   node daily.mjs install [--folder <dir>]  writes and loads a launchd job that runs it each day at 05:30
+//   node daily.mjs drain [--folder <dir>]    silently drains clean, landed, inactive worktrees across the folder
+//   node daily.mjs install [--folder <dir>]  writes and loads the 05:30 daily cleanup and hourly drain launchd jobs
 //
 // The session list comes from the files the Claude desktop app keeps for each
 // session, which hold its folder, title and archived flag but no pin, so a
@@ -20,6 +21,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 const LABEL = 'dev.ustack.cleanup-daily';
+const DRAIN_LABEL = 'dev.ustack.cleanup-drain';
 const SCAN = join(dirname(fileURLToPath(import.meta.url)), 'scan.mjs');
 const MACHINE = join(dirname(fileURLToPath(import.meta.url)), 'machine.mjs');
 const LOGS = join(homedir(), 'Library', 'Logs', 'cleanup-daily');
@@ -100,34 +102,69 @@ function run(folder) {
   return scan.status ?? 1;
 }
 
-function install(folder) {
-  const node = realpathSync(process.execPath);
-  const script = realpathSync(fileURLToPath(import.meta.url));
-  const plist = join(homedir(), 'Library', 'LaunchAgents', `${LABEL}.plist`);
-  const path = [dirname(node), '/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':');
-  const string = (value) => `<string>${value.replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</string>`;
+function drain(folder) {
+  const sessionsFile = join(tmpdir(), `cleanup-drain-sessions-${process.pid}.json`);
+  writeFileSync(sessionsFile, JSON.stringify(desktopSessions()));
+  const scan = spawnSync(process.execPath, [SCAN, '--repos', folder, '--delete', '--clean-landed-only', '--sessions', sessionsFile], { encoding: 'utf8', maxBuffer: 1024 ** 3 });
+  rmSync(sessionsFile, { force: true });
   mkdirSync(LOGS, { recursive: true });
+  const removed = (scan.stdout ?? '').split('\n').filter((line) => line.startsWith('removed ')).join('; ') || 'removed 0 items';
+  const entry = `${new Date().toISOString()} drain ${folder}: ${removed} (exit ${scan.status})\n`;
+  writeFileSync(join(LOGS, 'drain-last.txt'), `${entry}${scan.stdout ?? ''}${scan.stderr ? `\nstderr:\n${scan.stderr}` : ''}`);
+  console.log(entry.trim());
+  return scan.status ?? 1;
+}
+
+function writeAndLoadPlist({ domain, label, args, scheduleXml, pathEnv, logFile }) {
+  const plist = join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`);
+  const string = (value) => `<string>${value.replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</string>`;
   writeFileSync(
     plist,
     `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>Label</key>${string(LABEL)}
-<key>ProgramArguments</key><array>${string(node)}${string(script)}${string('run')}${string('--folder')}${string(folder)}</array>
-<key>StartCalendarInterval</key><dict><key>Hour</key><integer>5</integer><key>Minute</key><integer>30</integer></dict>
-<key>EnvironmentVariables</key><dict><key>PATH</key>${string(path)}<key>HOME</key>${string(homedir())}</dict>
-<key>StandardOutPath</key>${string(join(LOGS, 'launchd.log'))}
-<key>StandardErrorPath</key>${string(join(LOGS, 'launchd.log'))}
+<key>Label</key>${string(label)}
+<key>ProgramArguments</key><array>${args.map(string).join('')}</array>
+${scheduleXml}
+<key>EnvironmentVariables</key><dict><key>PATH</key>${string(pathEnv)}<key>HOME</key>${string(homedir())}</dict>
+<key>StandardOutPath</key>${string(logFile)}
+<key>StandardErrorPath</key>${string(logFile)}
 </dict></plist>
 `
   );
+  spawnSync('launchctl', ['bootout', `${domain}/${label}`]);
+  const loaded = spawnSync('launchctl', ['bootstrap', domain, plist], { encoding: 'utf8' });
+  return { loaded, plist };
+}
+
+function install(folder) {
+  const node = realpathSync(process.execPath);
+  const script = realpathSync(fileURLToPath(import.meta.url));
+  const pathEnv = [dirname(node), '/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':');
+  mkdirSync(LOGS, { recursive: true });
   const domain = `gui/${process.getuid()}`;
   spawnSync('launchctl', ['bootout', `${domain}/dev.dotai.cleanup-daily`]);
   rmSync(join(homedir(), 'Library', 'LaunchAgents', 'dev.dotai.cleanup-daily.plist'), { force: true });
-  spawnSync('launchctl', ['bootout', `${domain}/${LABEL}`]);
-  const loaded = spawnSync('launchctl', ['bootstrap', domain, plist], { encoding: 'utf8' });
-  console.log(loaded.status === 0 ? `installed ${plist}, running daily at 05:30 over ${folder}` : `wrote ${plist}, but launchctl refused it: ${loaded.stderr.trim()}`);
-  return loaded.status ?? 1;
+
+  const dailyJob = writeAndLoadPlist({
+    args: [node, script, 'run', '--folder', folder],
+    domain,
+    label: LABEL,
+    logFile: join(LOGS, 'launchd.log'),
+    pathEnv,
+    scheduleXml: '<key>StartCalendarInterval</key><dict><key>Hour</key><integer>5</integer><key>Minute</key><integer>30</integer></dict>',
+  });
+  const drainJob = writeAndLoadPlist({
+    args: [node, script, 'drain', '--folder', folder],
+    domain,
+    label: DRAIN_LABEL,
+    logFile: join(LOGS, 'drain-launchd.log'),
+    pathEnv,
+    scheduleXml: '<key>StartInterval</key><integer>3600</integer>',
+  });
+  console.log(dailyJob.loaded.status === 0 ? `installed ${dailyJob.plist}, running daily at 05:30 over ${folder}` : `wrote ${dailyJob.plist}, but launchctl refused it: ${dailyJob.loaded.stderr.trim()}`);
+  console.log(drainJob.loaded.status === 0 ? `installed ${drainJob.plist}, draining clean landed worktrees hourly over ${folder}` : `wrote ${drainJob.plist}, but launchctl refused it: ${drainJob.loaded.stderr.trim()}`);
+  return dailyJob.loaded.status === 0 && drainJob.loaded.status === 0 ? 0 : 1;
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
@@ -135,9 +172,10 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
   const at = rest.indexOf('--folder');
   const folder = resolve(at === -1 ? join(homedir(), 'git') : rest[at + 1]);
   if (command === 'run') process.exitCode = run(folder);
+  else if (command === 'drain') process.exitCode = drain(folder);
   else if (command === 'install') process.exitCode = install(folder);
   else {
-    console.error('usage: node daily.mjs run|install [--folder <dir>]');
+    console.error('usage: node daily.mjs run|drain|install [--folder <dir>]');
     process.exitCode = 2;
   }
 }

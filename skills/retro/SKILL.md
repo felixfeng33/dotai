@@ -24,7 +24,7 @@ Run from `<target>` (defaults to `.`; default window `7` days, override with `--
 1. **Owner prompts and corrections:** Extracts recent human-typed messages across Antigravity/T3, Claude Code, and Codex transcripts tied to `<target>`, stripping harness wrappers and automated worker briefs, and flags repeated steers, questions, and corrections (`again`, `still`, `why`, `stop`, `wrong`, `stale`, `clean`, `broken`, `duplicate`, `is that true`).
 2. **Factory yield and queue state:** Summarizes recent `git log` (product `feat`/`fix` vs. `chore`/rework/revert ratio, hot paths, worktree count) plus auto-detected queue/CI adapters when present (`dispatch --queue --json`, `local-ci` state and red/flake history, `review-ledger status`, `t3 thread list` active/stalled/high-item threads, and provider pool status).
 3. **Cross-boundary glue:** Checks user LaunchAgents referencing `<target>` or its sibling repos for dead paths, non-zero exit codes, and recent error tails in bot or daemon logs, catching broken wiring that single-repo checks miss.
-4. **Dev speed and delegated scanners:** Summarizes recent check step timings (slowest and most-failing steps) and invokes sibling `skill-audit`, `check-audit`, and `pstack-doctor` scanners in summary mode instead of re-implementing them.
+4. **Dev speed and delegated scanners:** Summarizes recent check step timings (slowest and most-failing steps over both the full window and `last24h`) and invokes sibling `skill-audit`, `check-audit`, and `pstack-doctor` scanners in summary mode instead of re-implementing them.
 
 ## Step 2: Diagnose from first principles
 

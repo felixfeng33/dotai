@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { zstdCompressSync } from 'node:zlib';
-import { autoCleanup, brief, deleteSafe, landed, removeLanded, scan } from './scan.mjs';
+import { autoCleanup, brief, deleteSafe, drainCleanup, landed, removeLanded, scan } from './scan.mjs';
 
 Object.assign(process.env, { CODEX_HOME: mkdtempSync(join(tmpdir(), 'cleanup-codex-')), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
 
@@ -717,4 +717,138 @@ test('scan checks T3 thread state for ~/.t3/worktrees: keeps live/pinned/unsettl
     assert.equal(JSON.parse(unreadable.stdout).items.find((each) => each.path === p)?.verdict, 'keep');
   }
   assert.equal(landedOf(t3Settled), 'safe');
+});
+
+test('scan drains clean landed settled/archived/orphaned T3 worktrees with 0h TTL while keeping dirty, unmerged, active, and locked ones', () => {
+  const f = fixture();
+  const remote = join(f.root, 'remote.git');
+  git(f.root, 'init', '-q', '--bare', '-b', 'next', remote);
+  git(f.main, 'remote', 'add', 'origin', remote);
+  git(f.main, 'push', '-q', 'origin', 'next');
+  git(f.main, 'remote', 'set-head', 'origin', 'next');
+
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'cleanup-t3-0h-')));
+  const wtRoot = join(home, '.t3', 'worktrees', 'repo');
+  mkdirSync(wtRoot, { recursive: true });
+  const t3SettledClean = join(wtRoot, 't3-settled-clean');
+  const t3SettledDirty = join(wtRoot, 't3-settled-dirty');
+  const t3SettledUnmerged = join(wtRoot, 't3-settled-unmerged');
+  const t3OrphanClean = join(wtRoot, 't3-orphan-clean');
+  const t3ActiveClean = join(wtRoot, 't3-active-clean');
+  const t3LockedClean = join(wtRoot, 't3-locked-clean');
+
+  git(f.main, 'worktree', 'add', '-q', '-b', 't3/settled-clean', t3SettledClean);
+  git(f.main, 'worktree', 'add', '-q', '-b', 't3/settled-dirty', t3SettledDirty);
+  git(f.main, 'worktree', 'add', '-q', '-b', 't3/settled-unmerged', t3SettledUnmerged);
+  git(f.main, 'worktree', 'add', '-q', '--detach', t3OrphanClean);
+  git(f.main, 'worktree', 'add', '-q', '-b', 't3/active-clean', t3ActiveClean);
+  git(f.main, 'worktree', 'add', '-q', '-b', 't3/locked-clean', t3LockedClean);
+  git(f.main, 'worktree', 'lock', '--reason', 'pinned by owner', t3LockedClean);
+
+  writeFileSync(join(t3SettledDirty, 'a.txt'), 'dirty edit\n');
+  writeFileSync(join(t3SettledUnmerged, 'unmerged.txt'), 'ahead commit\n');
+  git(t3SettledUnmerged, 'add', 'unmerged.txt');
+  git(t3SettledUnmerged, 'commit', '-q', '-m', 'unmerged work');
+
+  // Note: NONE of these worktrees are aged (0h quiet!).
+  const threads = [
+    { archived: false, pinned: false, settled: true, status: 'completed', threadId: 't-clean', title: 'Landed done', worktreePath: t3SettledClean },
+    { archived: false, pinned: false, settled: true, status: 'completed', threadId: 't-dirty', title: 'Settled dirty', worktreePath: t3SettledDirty },
+    { archived: false, pinned: false, settled: true, status: 'completed', threadId: 't-ahead', title: 'Settled ahead', worktreePath: t3SettledUnmerged },
+    { archived: false, pinned: false, settled: false, status: 'running', threadId: 't-active', title: 'Active worker', worktreePath: t3ActiveClean },
+    { archived: false, pinned: false, settled: true, status: 'completed', threadId: 't-locked', title: 'Locked done', worktreePath: t3LockedClean },
+  ];
+  const elsewhere = realpathSync(mkdtempSync(join(f.root, 'tmp-')));
+  const env = { ...process.env, CLEANUP_T3_THREADS_JSON: JSON.stringify(threads), HOME: home, TMPDIR: elsewhere };
+
+  const scanRun = spawnSync(process.execPath, [SCAN, '--repo', f.main, '--no-sizes', '--json'], { encoding: 'utf8', env });
+  assert.equal(scanRun.status, 0, scanRun.stderr);
+  const items = JSON.parse(scanRun.stdout).items;
+  const byPath = Object.fromEntries(items.map((item) => [item.path, item]));
+
+  assert.equal(byPath[t3SettledClean]?.verdict, 'safe');
+  assert.equal(byPath[t3SettledClean]?.cleanLanded, true);
+  assert.equal(byPath[t3OrphanClean]?.verdict, 'safe');
+  assert.equal(byPath[t3OrphanClean]?.cleanLanded, true);
+  assert.equal(byPath[t3SettledDirty]?.verdict, 'keep');
+  assert.match(byPath[t3SettledDirty]?.reason ?? '', /uncommitted/);
+  assert.equal(byPath[t3SettledUnmerged]?.verdict, 'keep');
+  assert.match(byPath[t3SettledUnmerged]?.reason ?? '', /unmerged/);
+  assert.equal(byPath[t3ActiveClean]?.verdict, 'keep');
+  assert.equal(byPath[t3LockedClean]?.verdict, 'keep');
+
+  // --delete --clean-landed-only removes ONLY clean landed settled/orphaned worktrees and leaves dirty/unmerged/active/locked/caches alone.
+  const drainRun = spawnSync(process.execPath, [SCAN, '--repo', f.main, '--delete', '--clean-landed-only', '--json'], { encoding: 'utf8', env });
+  assert.equal(drainRun.status, 0, drainRun.stderr);
+  const drained = JSON.parse(drainRun.stdout).removed.map((item) => item.path).sort();
+  assert.deepEqual(drained, [t3OrphanClean, t3SettledClean].sort());
+  assert.ok(!existsSync(t3SettledClean) && !existsSync(t3OrphanClean));
+  assert.ok(existsSync(t3SettledDirty) && existsSync(t3SettledUnmerged) && existsSync(t3ActiveClean) && existsSync(t3LockedClean));
+
+  // drainCleanup throttles by intervalHours (1h default) and respects auto cleanup: off.
+  const started = [];
+  const start = (repo, stamp) => started.push([repo, stamp]);
+  const now = Date.now();
+  const stamp = drainCleanup({ repo: f.main, now, intervalHours: 1, start });
+  assert.equal(stamp, join(f.main, '.git', 'cleanup', 'last-drain'));
+  assert.equal(started.length, 1);
+  assert.equal(drainCleanup({ repo: f.main, now: now + 30 * 60_000, intervalHours: 1, start }), null);
+  assert.equal(drainCleanup({ repo: f.main, now: now + 2 * 3_600_000, intervalHours: 1, start }), stamp);
+  assert.equal(started.length, 2);
+});
+
+test('scan reads T3 worktreePath and settled/active state from statev2.sqlite when CLEANUP_T3_THREADS_JSON is unset', () => {
+  const f = fixture();
+  const remote = join(f.root, 'remote.git');
+  git(f.root, 'init', '-q', '--bare', '-b', 'next', remote);
+  git(f.main, 'remote', 'add', 'origin', remote);
+  git(f.main, 'push', '-q', 'origin', 'next');
+  git(f.main, 'remote', 'set-head', 'origin', 'next');
+
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'cleanup-t3-db-')));
+  const wtRoot = join(home, '.t3', 'worktrees', 'repo');
+  mkdirSync(wtRoot, { recursive: true });
+  const t3Settled = join(wtRoot, 't3-db-settled');
+  const t3Running = join(wtRoot, 't3-db-running');
+  git(f.main, 'worktree', 'add', '-q', '-b', 't3/db-settled', t3Settled);
+  git(f.main, 'worktree', 'add', '-q', '-b', 't3/db-running', t3Running);
+
+  const dbPath = join(home, 'statev2.sqlite');
+  const sql = `
+CREATE TABLE orchestration_v2_projection_threads (
+  thread_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  archived_at TEXT,
+  deleted_at TEXT,
+  payload_json TEXT NOT NULL
+);
+CREATE TABLE orchestration_v2_projection_runs (
+  run_id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL,
+  status TEXT NOT NULL
+);
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  't-settled', 'Done work', NULL, NULL,
+  '${JSON.stringify({ settledAt: '2026-12-03T10:00:00Z', settledOverride: 'settled', worktreePath: t3Settled }).replaceAll("'", "''")}'
+);
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  't-running', 'Live work', NULL, NULL,
+  '${JSON.stringify({ worktreePath: t3Running }).replaceAll("'", "''")}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('r-1', 't-running', 1, 'running');
+`;
+  execFileSync('sqlite3', [dbPath, sql], { stdio: 'ignore' });
+
+  const elsewhere = realpathSync(mkdtempSync(join(f.root, 'tmp-')));
+  const env = { ...process.env, CLEANUP_T3_DB: dbPath, HOME: home, TMPDIR: elsewhere };
+  delete env.CLEANUP_T3_THREADS_JSON;
+
+  const run = spawnSync(process.execPath, [SCAN, '--repo', f.main, '--no-sizes', '--json'], { encoding: 'utf8', env });
+  assert.equal(run.status, 0, run.stderr);
+  const byPath = Object.fromEntries(JSON.parse(run.stdout).items.map((item) => [item.path, item]));
+  assert.equal(byPath[t3Settled]?.verdict, 'safe');
+  assert.equal(byPath[t3Settled]?.cleanLanded, true);
+  assert.equal(byPath[t3Running]?.verdict, 'keep');
+  assert.match(byPath[t3Running]?.reason ?? '', /running/);
 });
